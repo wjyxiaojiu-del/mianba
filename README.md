@@ -4,7 +4,7 @@
 
 **智能面试刷题助手**
 
-[立即体验](https://xiaojiu.pw/mianba) · [报告问题](https://github.com/wjyxiaojiu-del/mianba/issues)
+[立即体验](https://mianba.xiaojiu.pw) · [报告问题](https://github.com/wjyxiaojiu-del/mianba/issues)
 
 ![Version](https://img.shields.io/badge/version-1.0.0-cc785c?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-10b981?style=flat-square)
