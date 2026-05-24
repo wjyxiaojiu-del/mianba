@@ -1,0 +1,3749 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { SettingsDrawer } from '@/components/layout/SettingsDrawer'
+import { Badge, Button, Kbd, Skeleton, Spinner } from '@/components/ui'
+import { AIPanelWithStyles } from '@/components/ui/AIPanel'
+import { MarkdownRenderer } from '@/components/ui/LazyMarkdownRenderer'
+import { SpeechInputButton } from '@/components/ui/SpeechInputButton'
+import { useQuestion, useQuestions } from '@/hooks/useQuestions'
+import { useSpeechRecognition } from '@/hooks/useSpeechRecognition'
+import {
+  appendQuestionNoteContent,
+  getQuestionFlag,
+  getQuestionNote,
+  putQuestionNote,
+  setQuestionStarred,
+} from '@/lib/db'
+import { buildReviewNoteMarkdown, formatReviewNoteTime } from '@/lib/feedbackNote'
+import { createPracticeSessionPath, readPracticeSession } from '@/lib/practiceSession'
+import {
+  buildAnswerFeedbackContext,
+  buildAnswerFeedbackSystemSuffix,
+  useAIStore,
+} from '@/store/useAIStore'
+import { clearSessionReview, useStudyStore } from '@/store/useStudyStore'
+import {
+  DIFFICULTY_LABELS,
+  DIFFICULTY_STYLES,
+  type Question,
+  type QuestionNote,
+  STATUS_LABELS,
+  STATUS_STYLES,
+  type StudyStatus,
+} from '@/types'
+
+// ─── Status Action Button ─────────────────────────────────────────────────────
+
+interface StatusButtonProps {
+  onClick: () => void
+  label: string
+  sublabel: string
+  variant: 'danger' | 'warning' | 'success'
+  kbd: string
+  active: boolean
+  disabled?: boolean
+}
+
+function StatusButton({
+  onClick,
+  label,
+  sublabel,
+  variant,
+  kbd: kbdKey,
+  active,
+  disabled,
+}: StatusButtonProps) {
+  const colorMap = {
+    danger: {
+      idle: { color: '#ef4444', bg: 'rgba(239,68,68,0.06)', border: 'rgba(239,68,68,0.2)' },
+      active: { color: 'white', bg: '#ef4444', border: '#ef4444' },
+      hover: { color: '#ef4444', bg: 'rgba(239,68,68,0.12)', border: 'rgba(239,68,68,0.3)' },
+    },
+    warning: {
+      idle: { color: '#f59e0b', bg: 'rgba(245,158,11,0.06)', border: 'rgba(245,158,11,0.2)' },
+      active: { color: 'white', bg: '#f59e0b', border: '#f59e0b' },
+      hover: { color: '#f59e0b', bg: 'rgba(245,158,11,0.12)', border: 'rgba(245,158,11,0.3)' },
+    },
+    success: {
+      idle: { color: '#10b981', bg: 'rgba(16,185,129,0.06)', border: 'rgba(16,185,129,0.2)' },
+      active: { color: 'white', bg: '#10b981', border: '#10b981' },
+      hover: { color: '#10b981', bg: 'rgba(16,185,129,0.12)', border: 'rgba(16,185,129,0.3)' },
+    },
+  }
+
+  const c = colorMap[variant]
+  const cur = active ? c.active : c.idle
+
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      style={{
+        flex: 1,
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'center',
+        justifyContent: 'center',
+        gap: 3,
+        padding: '10px 8px',
+        borderRadius: 12,
+        border: `1px solid ${cur.border}`,
+        background: cur.bg,
+        color: cur.color,
+        cursor: 'pointer',
+        transition: 'all 0.18s',
+        opacity: disabled ? 0.4 : 1,
+        pointerEvents: disabled ? 'none' : 'auto',
+      }}
+      onMouseEnter={(e) => {
+        if (!active) {
+          const el = e.currentTarget
+          el.style.background = c.hover.bg
+          el.style.borderColor = c.hover.border
+        }
+      }}
+      onMouseLeave={(e) => {
+        if (!active) {
+          const el = e.currentTarget
+          el.style.background = cur.bg
+          el.style.borderColor = cur.border
+        }
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+        <span style={{ fontSize: 13, fontWeight: 600 }}>{label}</span>
+        <span
+          style={{
+            fontSize: 10,
+            fontFamily: 'var(--font-mono)',
+            padding: '1px 4px',
+            borderRadius: 4,
+            border: '1px solid',
+            borderColor: active ? 'rgba(255,255,255,0.35)' : 'var(--border)',
+            background: active ? 'rgba(255,255,255,0.2)' : 'var(--surface-2)',
+            color: active ? 'rgba(255,255,255,0.9)' : 'var(--text-3)',
+          }}
+        >
+          {kbdKey}
+        </span>
+      </div>
+      <span style={{ fontSize: 11, opacity: active ? 0.85 : 0.55 }}>{sublabel}</span>
+    </button>
+  )
+}
+
+// ─── Session Progress ─────────────────────────────────────────────────────────
+
+interface SessionProgressProps {
+  current: number
+  total: number
+  onExit: () => void
+}
+
+function SessionProgress({ current, total, onExit }: SessionProgressProps) {
+  const percent = total > 0 ? (current / total) * 100 : 0
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+      <button
+        type="button"
+        onClick={onExit}
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 6,
+          fontSize: 12,
+          color: 'var(--text-2)',
+          background: 'none',
+          border: 'none',
+          cursor: 'pointer',
+          padding: 0,
+          transition: 'color 0.15s',
+        }}
+        onMouseEnter={(e) => {
+          ;(e.currentTarget as HTMLElement).style.color = 'var(--text)'
+        }}
+        onMouseLeave={(e) => {
+          ;(e.currentTarget as HTMLElement).style.color = 'var(--text-2)'
+        }}
+      >
+        <svg
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <line x1="19" y1="12" x2="5" y2="12" />
+          <polyline points="12 19 5 12 12 5" />
+        </svg>
+        退出刷题
+      </button>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginLeft: 'auto' }}>
+        <div
+          style={{
+            width: 80,
+            height: 4,
+            background: 'var(--border)',
+            borderRadius: 99,
+            overflow: 'hidden',
+          }}
+        >
+          <div
+            style={{
+              height: '100%',
+              background: 'var(--primary)',
+              borderRadius: 99,
+              width: `${percent}%`,
+              transition: 'width 0.4s var(--ease-out)',
+            }}
+          />
+        </div>
+        <span
+          style={{
+            fontSize: 12,
+            fontWeight: 500,
+            color: 'var(--text-2)',
+            fontVariantNumeric: 'tabular-nums',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          {current} / {total}
+        </span>
+      </div>
+    </div>
+  )
+}
+
+// ─── Shortcut Hints ───────────────────────────────────────────────────────────
+
+function ShortcutHints({ answerVisible }: { answerVisible: boolean }) {
+  return (
+    <div
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        gap: 12,
+        flexWrap: 'wrap',
+        fontSize: 12,
+        color: 'var(--text-3)',
+      }}
+    >
+      {!answerVisible && (
+        <span style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+          <Kbd>Space</Kbd>
+          <span>查看答案</span>
+        </span>
+      )}
+      {answerVisible && (
+        <>
+          <span style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+            <Kbd>1</Kbd>
+            <span>没掌握</span>
+          </span>
+          <span style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+            <Kbd>2</Kbd>
+            <span>大概会</span>
+          </span>
+          <span style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+            <Kbd>3</Kbd>
+            <span>完全掌握</span>
+          </span>
+        </>
+      )}
+      <span style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+        <Kbd>→</Kbd>
+        <span>下一题</span>
+      </span>
+      <span style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+        <Kbd>←</Kbd>
+        <span>上一题</span>
+      </span>
+      <span style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+        <Kbd>N</Kbd>
+        <span>笔记</span>
+      </span>
+      <span style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+        <Kbd>A</Kbd>
+        <span>AI 助手</span>
+      </span>
+    </div>
+  )
+}
+
+// ─── Streak Celebration ───────────────────────────────────────────────────────
+
+interface StreakCelebrationProps {
+  streak: number
+  onDone: () => void
+}
+
+function StreakCelebration({ streak, onDone }: StreakCelebrationProps) {
+  useEffect(() => {
+    const t = setTimeout(onDone, 2200)
+    return () => clearTimeout(t)
+  }, [onDone])
+
+  const milestones: Record<number, { emoji: string; message: string; color: string }> = {
+    3: { emoji: '🔥', message: '连续 3 题！保持住！', color: '#f59e0b' },
+    5: { emoji: '⚡', message: '5 连击！状态很好！', color: '#cc785c' },
+    10: { emoji: '🚀', message: '10 连击！你太厉害了！', color: '#10b981' },
+    20: { emoji: '👑', message: '20 连击！无人能挡！', color: '#f59e0b' },
+    50: { emoji: '🏆', message: '50 连击！传说级别！', color: '#ef4444' },
+  }
+
+  // Find the highest matching milestone
+  const levels = [50, 20, 10, 5, 3]
+  const hit = levels.find((l) => streak === l)
+  if (!hit) return null
+
+  const { emoji, message, color } = milestones[hit]
+
+  return (
+    <div
+      style={{
+        position: 'fixed',
+        top: '50%',
+        left: '50%',
+        transform: 'translate(-50%, -50%)',
+        zIndex: 9998,
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'center',
+        gap: 8,
+        pointerEvents: 'none',
+        animation: 'streak-pop 2.2s var(--ease-spring) both',
+      }}
+    >
+      <span
+        style={{ fontSize: 64, lineHeight: 1, filter: 'drop-shadow(0 4px 12px rgba(0,0,0,0.18))' }}
+      >
+        {emoji}
+      </span>
+      <div
+        style={{
+          padding: '8px 20px',
+          borderRadius: 99,
+          background: color,
+          color: 'white',
+          fontSize: 14,
+          fontWeight: 700,
+          boxShadow: `0 4px 20px ${color}55`,
+          letterSpacing: '0.01em',
+        }}
+      >
+        {message}
+      </div>
+    </div>
+  )
+}
+
+// ─── Session Completion ──────────────────────────────────────────────────────
+
+interface SessionCompletionCardProps {
+  mastered: number
+  review: number
+  unlearned: number
+  total: number
+  retryCount: number
+  onRetry: () => void
+  onBackToPractice: () => void
+  onDashboard: () => void
+}
+
+function SessionCompletionCard({
+  mastered,
+  review,
+  unlearned,
+  total,
+  retryCount,
+  onRetry,
+  onBackToPractice,
+  onDashboard,
+}: SessionCompletionCardProps) {
+  const masteredPercent = total > 0 ? Math.round((mastered / total) * 100) : 0
+  const hasRetry = retryCount > 0
+
+  return (
+    <div
+      className="card animate-scale-in"
+      style={{
+        padding: 20,
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 16,
+        borderColor: mastered === total ? 'rgba(16,185,129,0.22)' : 'var(--border-subtle)',
+      }}
+    >
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'flex-start',
+          justifyContent: 'space-between',
+          gap: 12,
+        }}
+      >
+        <div style={{ minWidth: 0 }}>
+          <p
+            style={{
+              fontSize: 11,
+              fontWeight: 600,
+              color: 'var(--text-3)',
+              textTransform: 'uppercase',
+              letterSpacing: '0.06em',
+              marginBottom: 5,
+            }}
+          >
+            本轮完成
+          </p>
+          <h2 style={{ fontSize: 18, fontWeight: 700, color: 'var(--text)', lineHeight: 1.35 }}>
+            {hasRetry ? '还有可巩固的题目' : '这一轮全部掌握'}
+          </h2>
+          <p style={{ fontSize: 13, color: 'var(--text-2)', marginTop: 5, lineHeight: 1.6 }}>
+            {hasRetry
+              ? `建议立即重练 ${retryCount} 道未完全掌握的题，趁记忆还热。`
+              : '可以结束本轮，或者回到刷题配置继续挑战新的题目。'}
+          </p>
+        </div>
+        <div
+          style={{
+            flexShrink: 0,
+            minWidth: 58,
+            height: 58,
+            borderRadius: 14,
+            background: mastered === total ? 'var(--success-light)' : 'var(--primary-light)',
+            color: mastered === total ? 'var(--success)' : 'var(--primary)',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <span style={{ fontSize: 18, fontWeight: 800, lineHeight: 1 }}>{masteredPercent}%</span>
+          <span style={{ fontSize: 10, marginTop: 3 }}>掌握</span>
+        </div>
+      </div>
+
+      <div
+        className="session-completion-stats"
+        style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(3, 1fr)',
+          gap: 8,
+        }}
+      >
+        {[
+          { label: '已掌握', value: mastered, color: 'var(--success)', bg: 'var(--success-light)' },
+          { label: '待复习', value: review, color: 'var(--warning)', bg: 'var(--warning-light)' },
+          { label: '未学习', value: unlearned, color: 'var(--text-3)', bg: 'var(--surface-3)' },
+        ].map((item) => (
+          <div
+            key={item.label}
+            style={{
+              padding: '11px 12px',
+              borderRadius: 10,
+              background: 'var(--surface-2)',
+              border: '1px solid var(--border-subtle)',
+            }}
+          >
+            <p style={{ fontSize: 11, color: 'var(--text-3)', marginBottom: 3 }}>{item.label}</p>
+            <p
+              style={{
+                fontSize: 18,
+                fontWeight: 700,
+                color: item.color,
+                fontVariantNumeric: 'tabular-nums',
+                lineHeight: 1.2,
+              }}
+            >
+              {item.value}
+            </p>
+            <div
+              style={{
+                width: 20,
+                height: 3,
+                borderRadius: 99,
+                background: item.bg,
+                marginTop: 7,
+              }}
+            />
+          </div>
+        ))}
+      </div>
+
+      <div
+        className="session-completion-actions"
+        style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}
+      >
+        <Button
+          variant="primary"
+          size="sm"
+          onClick={hasRetry ? onRetry : onBackToPractice}
+          icon={
+            <svg
+              width="13"
+              height="13"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <polyline points="23 4 23 10 17 10" />
+              <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+            </svg>
+          }
+        >
+          {hasRetry ? `重练 ${retryCount} 题` : '继续刷题'}
+        </Button>
+        {hasRetry && (
+          <Button variant="secondary" size="sm" onClick={onBackToPractice}>
+            调整刷题
+          </Button>
+        )}
+        <Button variant="ghost" size="sm" onClick={onDashboard}>
+          回概览
+        </Button>
+      </div>
+    </div>
+  )
+}
+
+// ─── Related Practice ────────────────────────────────────────────────────────
+
+interface RelatedPracticeItem {
+  question: Question
+  status: StudyStatus
+  matchedTags: string[]
+}
+
+interface RelatedPracticeCardProps {
+  items: RelatedPracticeItem[]
+  onStartPractice: () => void
+}
+
+function RelatedPracticeCard({ items, onStartPractice }: RelatedPracticeCardProps) {
+  if (items.length === 0) return null
+
+  return (
+    <div
+      className="card animate-fade-in"
+      style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 14 }}
+    >
+      <div
+        className="related-practice-header"
+        style={{
+          display: 'flex',
+          alignItems: 'flex-start',
+          justifyContent: 'space-between',
+          gap: 12,
+        }}
+      >
+        <div style={{ minWidth: 0 }}>
+          <p
+            style={{
+              fontSize: 11,
+              fontWeight: 600,
+              color: 'var(--text-3)',
+              textTransform: 'uppercase',
+              letterSpacing: '0.06em',
+              marginBottom: 5,
+            }}
+          >
+            同主题加练
+          </p>
+          <h2 style={{ fontSize: 17, fontWeight: 700, color: 'var(--text)', lineHeight: 1.35 }}>
+            继续巩固相近考点
+          </h2>
+          <p style={{ fontSize: 13, color: 'var(--text-2)', marginTop: 5, lineHeight: 1.6 }}>
+            已按标签、模块和掌握状态挑出最相关的题目。
+          </p>
+        </div>
+        <Button
+          variant="secondary"
+          size="sm"
+          onClick={onStartPractice}
+          icon={
+            <svg
+              width="13"
+              height="13"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <polygon points="5 3 19 12 5 21 5 3" />
+            </svg>
+          }
+        >
+          练这 {items.length} 题
+        </Button>
+      </div>
+
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        {items.slice(0, 3).map((item) => {
+          const difficultyStyle = DIFFICULTY_STYLES[item.question.difficulty]
+          const statusStyle = STATUS_STYLES[item.status]
+          const detailParts = [
+            item.question.module,
+            item.matchedTags.length > 0 ? item.matchedTags.slice(0, 2).join(' / ') : null,
+          ].filter(Boolean)
+
+          return (
+            <Link
+              key={item.question.id}
+              to={`/questions/${item.question.id}`}
+              className="related-practice-row"
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'minmax(0, 1fr) auto',
+                gap: 12,
+                alignItems: 'center',
+                padding: '11px 12px',
+                borderRadius: 10,
+                border: '1px solid var(--border-subtle)',
+                background: 'var(--surface-2)',
+                textDecoration: 'none',
+                color: 'inherit',
+              }}
+            >
+              <div style={{ minWidth: 0 }}>
+                <p
+                  style={{
+                    fontSize: 13,
+                    fontWeight: 600,
+                    color: 'var(--text)',
+                    lineHeight: 1.45,
+                    marginBottom: 5,
+                  }}
+                >
+                  {item.question.question}
+                </p>
+                <p
+                  style={{
+                    fontSize: 11,
+                    color: 'var(--text-3)',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {detailParts.join(' · ')}
+                </p>
+              </div>
+              <div
+                style={{ display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}
+              >
+                <Badge size="sm" variant="ghost" style={difficultyStyle}>
+                  {DIFFICULTY_LABELS[item.question.difficulty]}
+                </Badge>
+                <Badge size="sm" variant="ghost" style={statusStyle}>
+                  {STATUS_LABELS[item.status]}
+                </Badge>
+              </div>
+            </Link>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
+// ─── My Answer Input ("我的作答") ─────────────────────────────────────────────
+// Design principle: 先作答，再看答案 — shown ABOVE the answer card.
+// Always starts open. Collapses only if user explicitly closes it.
+// StudyMode affects placement and behavior:
+//   answer-first    → shown above answer card, answer hidden until ready
+//   answer-alongside → shown inside answer card (side-by-side)
+//   memory-only     → hidden entirely
+
+const MY_ANSWER_DRAFT_PREFIX = 'iface_my_answer_draft_'
+
+function getMyAnswerDraftKey(questionId: string): string {
+  return `${MY_ANSWER_DRAFT_PREFIX}${questionId}`
+}
+
+function loadMyAnswerDraft(questionId: string): string {
+  if (!questionId) return ''
+
+  try {
+    return localStorage.getItem(getMyAnswerDraftKey(questionId)) ?? ''
+  } catch {
+    return ''
+  }
+}
+
+function saveMyAnswerDraft(questionId: string, text: string): void {
+  if (!questionId) return
+
+  try {
+    const key = getMyAnswerDraftKey(questionId)
+    if (text.trim()) {
+      localStorage.setItem(key, text)
+    } else {
+      localStorage.removeItem(key)
+    }
+  } catch {
+    // ignore storage failures
+  }
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  return (
+    target.isContentEditable ||
+    target.tagName === 'INPUT' ||
+    target.tagName === 'TEXTAREA' ||
+    target.tagName === 'SELECT'
+  )
+}
+
+function appendSpeechTranscript(current: string, transcript: string): string {
+  const next = transcript.trim()
+  if (!next) return current
+  if (!current.trim()) return next
+  return `${current.trimEnd()} ${next}`
+}
+
+interface MyAnswerInputProps {
+  questionId: string
+  questionText: string
+  answerText: string
+  onOpenAIPanel: () => void
+  onOpenNote?: () => void
+  isAiEnabled: boolean
+  onNoteSaved?: () => void
+  /** When true the component is in "compact / inside answer card" mode */
+  compact?: boolean
+}
+
+function MyAnswerInput({
+  questionId,
+  questionText,
+  answerText,
+  onOpenAIPanel,
+  onOpenNote,
+  isAiEnabled,
+  onNoteSaved,
+  compact = false,
+}: MyAnswerInputProps) {
+  const { sendMessage, streaming, streamingQuestionId } = useAIStore()
+
+  // Always start expanded — no collapsed gate
+  const [collapsed, setCollapsed] = useState(false)
+  const [text, setText] = useState(() => loadMyAnswerDraft(questionId))
+  const [feedback, setFeedback] = useState<string | null>(null)
+  const [streamingFeedback, setStreamingFeedback] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const [savingNote, setSavingNote] = useState(false)
+  const [noteSaved, setNoteSaved] = useState(false)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+
+  const isStreaming = streaming && streamingQuestionId === `${questionId}_selfcheck`
+
+  const handleSpeechTranscript = useCallback((transcript: string) => {
+    setText((prev) => appendSpeechTranscript(prev, transcript))
+    window.setTimeout(() => textareaRef.current?.focus(), 0)
+  }, [])
+
+  const speech = useSpeechRecognition({
+    lang: 'zh-CN',
+    onFinalTranscript: handleSpeechTranscript,
+    onError: setError,
+  })
+
+  // Reset when question changes — always open again, but restore that question's draft.
+  useEffect(() => {
+    speech.stop()
+    setCollapsed(false)
+    setText(loadMyAnswerDraft(questionId))
+    setFeedback(null)
+    setStreamingFeedback('')
+    setError(null)
+    setSavingNote(false)
+    setNoteSaved(false)
+  }, [questionId, speech.stop])
+
+  useEffect(() => {
+    if (feedback || streamingFeedback) return
+    saveMyAnswerDraft(questionId, text)
+  }, [feedback, questionId, streamingFeedback, text])
+
+  // Auto-focus only in answer-first mode. In answer-alongside mode the input
+  // mounts after pressing Space, so focusing it would unexpectedly scroll down.
+  useEffect(() => {
+    if (!compact && !collapsed && !feedback) {
+      setTimeout(() => textareaRef.current?.focus(), 80)
+    }
+  }, [collapsed, compact, feedback])
+
+  const handleSubmit = useCallback(async () => {
+    if (!text.trim() || isStreaming) return
+
+    speech.stop()
+    setError(null)
+    setStreamingFeedback('')
+
+    const contextMessages = buildAnswerFeedbackContext({
+      questionText,
+      referenceAnswer: answerText,
+      userAnswer: text.trim(),
+    })
+
+    // Use a dedicated sub-id so it doesn't pollute the main AI chat
+    await sendMessage(
+      `${questionId}_selfcheck`,
+      '请批改我的作答，并给出一版更适合面试口述的修正版。',
+      contextMessages,
+      buildAnswerFeedbackSystemSuffix(),
+      (chunk) => setStreamingFeedback((prev) => prev + chunk),
+      (full) => {
+        setFeedback(full)
+        setStreamingFeedback('')
+        saveMyAnswerDraft(questionId, '')
+      },
+      (err) => {
+        setError(err)
+        setStreamingFeedback('')
+      },
+    )
+  }, [text, isStreaming, speech.stop, questionId, questionText, answerText, sendMessage])
+
+  const handleKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+      if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault()
+        handleSubmit()
+      }
+    },
+    [handleSubmit],
+  )
+
+  const handleCollapse = useCallback(() => {
+    speech.stop()
+    setCollapsed(true)
+  }, [speech.stop])
+
+  const handleReset = useCallback(() => {
+    speech.stop()
+    setFeedback(null)
+    setStreamingFeedback('')
+    setText('')
+    setError(null)
+    setSavingNote(false)
+    setNoteSaved(false)
+    saveMyAnswerDraft(questionId, '')
+    setTimeout(() => textareaRef.current?.focus(), 60)
+  }, [questionId, speech.stop])
+
+  const handleSaveFeedbackToNote = useCallback(async () => {
+    if (!feedback || savingNote || noteSaved) return
+
+    setSavingNote(true)
+    setError(null)
+    try {
+      await appendQuestionNoteContent(
+        questionId,
+        buildReviewNoteMarkdown({
+          questionText,
+          userAnswer: text,
+          feedback,
+        }),
+      )
+      setNoteSaved(true)
+      onNoteSaved?.()
+    } catch (err) {
+      setError(`保存笔记失败：${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setSavingNote(false)
+    }
+  }, [feedback, noteSaved, onNoteSaved, questionId, questionText, savingNote, text])
+
+  const displayFeedback = feedback ?? (streamingFeedback || null)
+
+  const wrapperStyle: React.CSSProperties = compact
+    ? { borderTop: '1px solid var(--border-subtle)', marginTop: 4, paddingTop: 14 }
+    : {
+        background: 'var(--surface)',
+        border: '1px solid var(--border-subtle)',
+        borderRadius: 14,
+        boxShadow: 'var(--shadow-sm)',
+        overflow: 'hidden',
+      }
+
+  if (collapsed) {
+    return (
+      <div style={wrapperStyle}>
+        <button
+          type="button"
+          onClick={() => setCollapsed(false)}
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 7,
+            width: '100%',
+            padding: compact ? '9px 12px' : '12px 16px',
+            background: 'transparent',
+            border: compact ? '1px dashed var(--border)' : 'none',
+            borderRadius: compact ? 10 : 0,
+            color: 'var(--text-3)',
+            fontSize: 'var(--control-font-size)',
+            cursor: 'pointer',
+            transition: 'all 0.15s',
+            textAlign: 'left',
+          }}
+          onMouseEnter={(e) => {
+            const el = e.currentTarget
+            el.style.color = 'var(--primary)'
+            el.style.background = 'var(--primary-light)'
+          }}
+          onMouseLeave={(e) => {
+            const el = e.currentTarget
+            el.style.color = 'var(--text-3)'
+            el.style.background = 'transparent'
+          }}
+        >
+          <svg
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <path d="M12 20h9" />
+            <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
+          </svg>
+          我的作答已收起，点击展开…
+        </button>
+      </div>
+    )
+  }
+
+  return (
+    <div style={wrapperStyle}>
+      {/* ── Header ── */}
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          padding: compact ? '0 0 10px 0' : '14px 16px 10px',
+          borderBottom: compact ? 'none' : '1px solid var(--border-subtle)',
+        }}
+      >
+        <span
+          style={{
+            fontSize: 'var(--control-font-size)',
+            fontWeight: 600,
+            color: 'var(--text)',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+          }}
+        >
+          <span
+            style={{
+              width: 22,
+              height: 22,
+              borderRadius: 6,
+              background: 'var(--primary-light)',
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="var(--primary)"
+              strokeWidth="2.2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="M12 20h9" />
+              <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
+            </svg>
+          </span>
+          我的作答
+        </span>
+        <button
+          type="button"
+          onClick={handleCollapse}
+          style={{
+            background: 'none',
+            border: 'none',
+            color: 'var(--text-3)',
+            cursor: 'pointer',
+            fontSize: 11,
+            padding: '3px 6px',
+            borderRadius: 5,
+            transition: 'all 0.15s',
+          }}
+          onMouseEnter={(e) => {
+            ;(e.currentTarget as HTMLElement).style.background = 'var(--surface-3)'
+          }}
+          onMouseLeave={(e) => {
+            ;(e.currentTarget as HTMLElement).style.background = 'none'
+          }}
+          title="收起作答区"
+        >
+          收起
+        </button>
+      </div>
+
+      <div
+        style={{
+          padding: compact ? '10px 0 0' : '12px 16px 16px',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 10,
+        }}
+      >
+        {/* Input area — only show when no feedback yet */}
+        {!displayFeedback && (
+          <div
+            style={{
+              borderRadius: 10,
+              border: '1px solid var(--border)',
+              background: 'var(--surface-2)',
+              overflow: 'hidden',
+              transition: 'border-color 0.15s, box-shadow 0.15s',
+            }}
+            onFocusCapture={(e) => {
+              ;(e.currentTarget as HTMLElement).style.borderColor = 'var(--primary)'
+              ;(e.currentTarget as HTMLElement).style.boxShadow = '0 0 0 3px var(--primary-light)'
+            }}
+            onBlurCapture={(e) => {
+              ;(e.currentTarget as HTMLElement).style.borderColor = 'var(--border)'
+              ;(e.currentTarget as HTMLElement).style.boxShadow = 'none'
+            }}
+          >
+            <textarea
+              ref={textareaRef}
+              value={text}
+              onChange={(e) => setText(e.target.value)}
+              onKeyDown={handleKeyDown}
+              placeholder="用自己的话说说你对这道题的理解……不用完整，写核心思路就行"
+              rows={3}
+              style={{
+                width: '100%',
+                padding: '10px 12px',
+                background: 'none',
+                border: 'none',
+                outline: 'none',
+                color: 'var(--text)',
+                fontSize: 'var(--control-font-size)',
+                lineHeight: 1.6,
+                resize: 'vertical',
+                minHeight: 72,
+                fontFamily: 'var(--font-sans)',
+              }}
+            />
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                padding: '6px 10px',
+                borderTop: '1px solid var(--border-subtle)',
+                background: 'var(--surface-2)',
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  minWidth: 0,
+                  flex: 1,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <SpeechInputButton
+                  supported={speech.supported}
+                  listening={speech.listening}
+                  disabled={isStreaming}
+                  onToggle={speech.toggle}
+                />
+                {speech.interimTranscript ? (
+                  <span
+                    title={speech.interimTranscript}
+                    style={{
+                      minWidth: 0,
+                      maxWidth: compact ? 160 : 260,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                      fontSize: 11,
+                      color: 'var(--primary)',
+                    }}
+                  >
+                    正在识别：{speech.interimTranscript}
+                  </span>
+                ) : (
+                  <span style={{ fontSize: 11, color: 'var(--text-3)' }}>
+                    {isAiEnabled ? (
+                      <>⌘+Enter 提交作答</>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={onOpenAIPanel}
+                        style={{
+                          background: 'none',
+                          border: 'none',
+                          color: 'var(--primary)',
+                          cursor: 'pointer',
+                          fontSize: 11,
+                          padding: 0,
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 4,
+                        }}
+                      >
+                        <svg
+                          width="11"
+                          height="11"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2.5"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        >
+                          <circle cx="12" cy="12" r="3" />
+                          <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
+                        </svg>
+                        配置 AI 才能获得反馈
+                      </button>
+                    )}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={handleSubmit}
+                disabled={!text.trim() || !isAiEnabled || isStreaming}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 5,
+                  padding: '4px 12px',
+                  borderRadius: 7,
+                  border: 'none',
+                  background: text.trim() && isAiEnabled ? 'var(--primary)' : 'var(--surface-3)',
+                  color: text.trim() && isAiEnabled ? 'white' : 'var(--text-3)',
+                  fontSize: 12,
+                  fontWeight: 500,
+                  cursor: text.trim() && isAiEnabled ? 'pointer' : 'default',
+                  transition: 'all 0.15s',
+                }}
+              >
+                <svg
+                  width="11"
+                  height="11"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <line x1="22" y1="2" x2="11" y2="13" />
+                  <polygon points="22 2 15 22 11 13 2 9 22 2" />
+                </svg>
+                提交作答
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Streaming / feedback result */}
+        {(displayFeedback || isStreaming) && (
+          <div
+            style={{
+              borderRadius: 10,
+              border: '1px solid var(--border-subtle)',
+              background: 'var(--surface-2)',
+              overflow: 'hidden',
+              animation: 'scale-in 0.2s var(--ease-spring) both',
+            }}
+          >
+            {/* User's answer preview */}
+            <div
+              style={{
+                padding: '10px 14px',
+                borderBottom: '1px solid var(--border-subtle)',
+                background: 'var(--surface-3)',
+              }}
+            >
+              <p style={{ fontSize: 11, color: 'var(--text-3)', marginBottom: 4 }}>我的作答</p>
+              <p
+                style={{
+                  fontSize: 12,
+                  color: 'var(--text-2)',
+                  lineHeight: 1.55,
+                  whiteSpace: 'pre-wrap',
+                }}
+              >
+                {text}
+              </p>
+            </div>
+
+            {/* AI feedback */}
+            <div style={{ padding: '12px 14px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8 }}>
+                <div
+                  style={{
+                    width: 18,
+                    height: 18,
+                    borderRadius: 5,
+                    background: 'var(--primary-light)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    flexShrink: 0,
+                  }}
+                >
+                  <svg
+                    width="10"
+                    height="10"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="var(--primary)"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="M12 2a2 2 0 0 1 2 2c0 .74-.4 1.39-1 1.73V7h1a7 7 0 0 1 7 7h1a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-1v1a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-1H2a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1h1a7 7 0 0 1 7-7h1V5.73c-.6-.34-1-.99-1-1.73a2 2 0 0 1 2-2z" />
+                    <circle cx="7.5" cy="14.5" r="1.5" />
+                    <circle cx="16.5" cy="14.5" r="1.5" />
+                  </svg>
+                </div>
+                <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-2)' }}>
+                  AI 点评
+                </span>
+                {isStreaming && (
+                  <span style={{ display: 'inline-flex', gap: 3, marginLeft: 4 }}>
+                    {[0, 1, 2].map((i) => (
+                      <span
+                        key={i}
+                        style={{
+                          width: 4,
+                          height: 4,
+                          borderRadius: '50%',
+                          background: 'var(--primary)',
+                          display: 'inline-block',
+                          animation: `ai-dot-bounce 1.2s ease-in-out ${i * 0.2}s infinite`,
+                        }}
+                      />
+                    ))}
+                  </span>
+                )}
+              </div>
+              {displayFeedback && (
+                <div className="prose" style={{ fontSize: 13 }}>
+                  <MarkdownRenderer content={displayFeedback} />
+                </div>
+              )}
+            </div>
+
+            {/* Actions after feedback */}
+            {feedback && !isStreaming && (
+              <div
+                style={{
+                  padding: '8px 14px',
+                  borderTop: '1px solid var(--border-subtle)',
+                  display: 'flex',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={handleSaveFeedbackToNote}
+                  disabled={savingNote || noteSaved}
+                  style={{
+                    fontSize: 12,
+                    color: noteSaved ? 'var(--success)' : 'var(--primary)',
+                    background: noteSaved ? 'var(--success-light)' : 'var(--primary-light)',
+                    border: '1px solid',
+                    borderColor: noteSaved
+                      ? 'rgba(16,185,129,0.2)'
+                      : 'rgba(var(--primary-rgb),0.2)',
+                    cursor: savingNote || noteSaved ? 'default' : 'pointer',
+                    padding: '3px 8px',
+                    borderRadius: 6,
+                    transition: 'all 0.15s',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    opacity: savingNote ? 0.65 : 1,
+                  }}
+                  onMouseEnter={(e) => {
+                    if (!savingNote && !noteSaved) {
+                      ;(e.currentTarget as HTMLElement).style.borderColor =
+                        'rgba(var(--primary-rgb),0.35)'
+                    }
+                  }}
+                  onMouseLeave={(e) => {
+                    ;(e.currentTarget as HTMLElement).style.borderColor = noteSaved
+                      ? 'rgba(16,185,129,0.2)'
+                      : 'rgba(var(--primary-rgb),0.2)'
+                  }}
+                >
+                  {savingNote ? (
+                    <Spinner size="sm" />
+                  ) : (
+                    <svg
+                      width="11"
+                      height="11"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.5"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    >
+                      <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
+                      <polyline points="17 21 17 13 7 13 7 21" />
+                      <polyline points="7 3 7 8 15 8" />
+                    </svg>
+                  )}
+                  {savingNote ? '保存中…' : noteSaved ? '已保存到笔记' : '保存为复盘笔记'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleReset}
+                  style={{
+                    fontSize: 12,
+                    color: 'var(--text-3)',
+                    background: 'none',
+                    border: 'none',
+                    cursor: 'pointer',
+                    padding: '3px 6px',
+                    borderRadius: 6,
+                    transition: 'all 0.15s',
+                  }}
+                  onMouseEnter={(e) => {
+                    ;(e.currentTarget as HTMLElement).style.background = 'var(--surface-3)'
+                    ;(e.currentTarget as HTMLElement).style.color = 'var(--text)'
+                  }}
+                  onMouseLeave={(e) => {
+                    ;(e.currentTarget as HTMLElement).style.background = 'none'
+                    ;(e.currentTarget as HTMLElement).style.color = 'var(--text-3)'
+                  }}
+                >
+                  重新作答
+                </button>
+                {noteSaved && onOpenNote && (
+                  <button
+                    type="button"
+                    onClick={onOpenNote}
+                    style={{
+                      fontSize: 12,
+                      color: 'var(--text-2)',
+                      background: 'var(--surface-2)',
+                      border: '1px solid var(--border-subtle)',
+                      cursor: 'pointer',
+                      padding: '3px 8px',
+                      borderRadius: 6,
+                      transition: 'all 0.15s',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 4,
+                    }}
+                    onMouseEnter={(e) => {
+                      ;(e.currentTarget as HTMLElement).style.color = 'var(--primary)'
+                      ;(e.currentTarget as HTMLElement).style.borderColor =
+                        'rgba(var(--primary-rgb),0.25)'
+                    }}
+                    onMouseLeave={(e) => {
+                      ;(e.currentTarget as HTMLElement).style.color = 'var(--text-2)'
+                      ;(e.currentTarget as HTMLElement).style.borderColor = 'var(--border-subtle)'
+                    }}
+                  >
+                    <svg
+                      width="11"
+                      height="11"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.3"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    >
+                      <path d="M4 19.5V5a2 2 0 0 1 2-2h12v18H6a2 2 0 0 1-2-1.5z" />
+                      <path d="M8 7h6" />
+                      <path d="M8 11h8" />
+                    </svg>
+                    打开笔记
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onOpenAIPanel}
+                  style={{
+                    fontSize: 12,
+                    color: 'var(--primary)',
+                    background: 'none',
+                    border: 'none',
+                    cursor: 'pointer',
+                    padding: '3px 6px',
+                    borderRadius: 6,
+                    transition: 'all 0.15s',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 4,
+                  }}
+                  onMouseEnter={(e) => {
+                    ;(e.currentTarget as HTMLElement).style.background = 'var(--primary-light)'
+                  }}
+                  onMouseLeave={(e) => {
+                    ;(e.currentTarget as HTMLElement).style.background = 'none'
+                  }}
+                >
+                  <svg
+                    width="11"
+                    height="11"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="M12 2a2 2 0 0 1 2 2c0 .74-.4 1.39-1 1.73V7h1a7 7 0 0 1 7 7h1a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-1v1a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-1H2a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1h1a7 7 0 0 1 7-7h1V5.73c-.6-.34-1-.99-1-1.73a2 2 0 0 1 2-2z" />
+                    <circle cx="7.5" cy="14.5" r="1.5" />
+                    <circle cx="16.5" cy="14.5" r="1.5" />
+                  </svg>
+                  深入讨论
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {error && (
+          <div
+            style={{
+              padding: '9px 12px',
+              borderRadius: 9,
+              background: 'rgba(239,68,68,0.08)',
+              border: '1px solid rgba(239,68,68,0.2)',
+              fontSize: 12,
+              color: '#ef4444',
+            }}
+          >
+            {error}
+            <button
+              type="button"
+              onClick={() => setError(null)}
+              style={{
+                marginLeft: 8,
+                background: 'none',
+                border: 'none',
+                color: '#ef4444',
+                cursor: 'pointer',
+                fontSize: 12,
+                textDecoration: 'underline',
+                padding: 0,
+              }}
+            >
+              关闭
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+// ─── Question Notes ──────────────────────────────────────────────────────────
+
+interface QuestionNotesProps {
+  questionId: string
+  refreshKey: number
+  embedded?: boolean
+  autoFocus?: boolean
+  onContentStateChange?: (hasContent: boolean) => void
+}
+
+type NoteSaveStatus = 'idle' | 'saving' | 'saved' | 'error'
+
+const NOTE_TEMPLATES = [
+  { id: 'understanding', label: '理解', text: '## 我的理解\n- ' },
+  { id: 'pitfall', label: '易错', text: '## 易错点\n- ' },
+  { id: 'speech', label: '口述', text: '## 面试口述\n- ' },
+  { id: 'followup', label: '追问', text: '## 追问\n- ' },
+] as const
+
+function buildNoteInsertion(
+  content: string,
+  insertText: string,
+  start: number,
+  end: number,
+): { nextContent: string; nextCursor: number } {
+  const before = content.slice(0, start)
+  const after = content.slice(end)
+  const prefix = before.trim().length > 0 && !before.endsWith('\n\n') ? '\n\n' : ''
+  const suffix = after.trim().length > 0 && !after.startsWith('\n\n') ? '\n\n' : ''
+  const insertion = `${prefix}${insertText}${suffix}`
+
+  return {
+    nextContent: `${before}${insertion}${after}`,
+    nextCursor: before.length + insertion.length,
+  }
+}
+
+function QuestionNotes({
+  questionId,
+  refreshKey,
+  embedded = false,
+  autoFocus = false,
+  onContentStateChange,
+}: QuestionNotesProps) {
+  const [content, setContent] = useState('')
+  const [createdAt, setCreatedAt] = useState<number | null>(null)
+  const [updatedAt, setUpdatedAt] = useState<number | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [saveStatus, setSaveStatus] = useState<NoteSaveStatus>('idle')
+  const [mode, setMode] = useState<'edit' | 'preview'>('edit')
+  const [speechError, setSpeechError] = useState<string | null>(null)
+
+  const loadedContentRef = useRef('')
+  const saveTimerRef = useRef<number | null>(null)
+  const statusTimerRef = useRef<number | null>(null)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+
+  const focusEditor = useCallback(() => {
+    window.setTimeout(() => textareaRef.current?.focus(), 0)
+  }, [])
+
+  const handleNoteSpeechTranscript = useCallback((transcript: string) => {
+    setContent((prev) => appendSpeechTranscript(prev, transcript))
+    setSpeechError(null)
+    window.setTimeout(() => textareaRef.current?.focus(), 0)
+  }, [])
+
+  const speech = useSpeechRecognition({
+    lang: 'zh-CN',
+    onFinalTranscript: handleNoteSpeechTranscript,
+    onError: setSpeechError,
+  })
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey intentionally reloads the IndexedDB note after AI feedback is appended.
+  useEffect(() => {
+    let cancelled = false
+
+    if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current)
+    speech.stop()
+    setLoading(true)
+    setSaveStatus('idle')
+    setSpeechError(null)
+
+    getQuestionNote(questionId)
+      .then((note: QuestionNote | undefined) => {
+        if (cancelled) return
+        const nextContent = note?.content ?? ''
+        loadedContentRef.current = nextContent
+        setContent(nextContent)
+        setCreatedAt(note?.createdAt ?? null)
+        setUpdatedAt(note?.updatedAt ?? null)
+        onContentStateChange?.(nextContent.trim().length > 0)
+        setLoading(false)
+      })
+      .catch(() => {
+        if (cancelled) return
+        loadedContentRef.current = ''
+        setContent('')
+        setCreatedAt(null)
+        setUpdatedAt(null)
+        onContentStateChange?.(false)
+        setSaveStatus('error')
+        setLoading(false)
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [questionId, refreshKey, onContentStateChange, speech.stop])
+
+  useEffect(() => {
+    if (!autoFocus || loading || mode !== 'edit') return
+    focusEditor()
+  }, [autoFocus, focusEditor, loading, mode])
+
+  useEffect(() => {
+    return () => {
+      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current)
+      if (statusTimerRef.current) window.clearTimeout(statusTimerRef.current)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (loading) return
+    if (content === loadedContentRef.current) return
+
+    if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current)
+    if (statusTimerRef.current) window.clearTimeout(statusTimerRef.current)
+
+    setSaveStatus('saving')
+    const nextContent = content
+
+    saveTimerRef.current = window.setTimeout(async () => {
+      const now = Date.now()
+      try {
+        await putQuestionNote({
+          questionId,
+          content: nextContent,
+          createdAt: createdAt ?? now,
+          updatedAt: now,
+        })
+
+        loadedContentRef.current = nextContent
+        if (nextContent.trim()) {
+          setCreatedAt((prev) => prev ?? now)
+          setUpdatedAt(now)
+        } else {
+          setCreatedAt(null)
+          setUpdatedAt(null)
+        }
+        onContentStateChange?.(nextContent.trim().length > 0)
+        setSaveStatus('saved')
+        statusTimerRef.current = window.setTimeout(() => setSaveStatus('idle'), 1600)
+      } catch {
+        setSaveStatus('error')
+      }
+    }, 650)
+
+    return () => {
+      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current)
+    }
+  }, [content, createdAt, loading, onContentStateChange, questionId])
+
+  const handleModeChange = useCallback(
+    (nextMode: 'edit' | 'preview') => {
+      setMode(nextMode)
+      if (nextMode === 'edit') focusEditor()
+    },
+    [focusEditor],
+  )
+
+  const handleInsertTemplate = useCallback(
+    (insertText: string) => {
+      const editor = textareaRef.current
+      const start = editor?.selectionStart ?? content.length
+      const end = editor?.selectionEnd ?? content.length
+      const { nextContent, nextCursor } = buildNoteInsertion(content, insertText, start, end)
+
+      setMode('edit')
+      setContent(nextContent)
+      window.setTimeout(() => {
+        textareaRef.current?.focus()
+        textareaRef.current?.setSelectionRange(nextCursor, nextCursor)
+      }, 0)
+    },
+    [content],
+  )
+
+  const noteLength = content.trim().length
+
+  const statusText =
+    saveStatus === 'saving'
+      ? '保存中…'
+      : saveStatus === 'saved'
+        ? '已保存'
+        : saveStatus === 'error'
+          ? '保存失败'
+          : updatedAt
+            ? `最后编辑 ${formatReviewNoteTime(updatedAt)}`
+            : '自动保存'
+
+  return (
+    <div
+      className={embedded ? 'animate-fade-in' : 'card animate-fade-in'}
+      style={{
+        padding: embedded ? 0 : 18,
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 10,
+        minHeight: embedded ? '100%' : undefined,
+      }}
+    >
+      <div
+        style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+          <span
+            style={{
+              width: 24,
+              height: 24,
+              borderRadius: 7,
+              background: 'var(--primary-light)',
+              color: 'var(--primary)',
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              flexShrink: 0,
+            }}
+          >
+            <svg
+              width="13"
+              height="13"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="M4 19.5V5a2 2 0 0 1 2-2h12v18H6a2 2 0 0 1-2-1.5z" />
+              <path d="M8 7h6" />
+              <path d="M8 11h8" />
+            </svg>
+          </span>
+          <div style={{ minWidth: 0 }}>
+            <h2 style={{ fontSize: 13, fontWeight: 600, color: 'var(--text)' }}>题目笔记</h2>
+            <p
+              style={{
+                fontSize: 11,
+                color: saveStatus === 'error' ? 'var(--danger)' : 'var(--text-3)',
+                marginTop: 1,
+              }}
+            >
+              {loading ? '加载中…' : statusText}
+            </p>
+          </div>
+        </div>
+
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 2,
+            padding: 2,
+            borderRadius: 8,
+            background: 'var(--surface-2)',
+            border: '1px solid var(--border-subtle)',
+            flexShrink: 0,
+          }}
+        >
+          {(['edit', 'preview'] as const).map((item) => {
+            const active = mode === item
+            return (
+              <button
+                key={item}
+                type="button"
+                onClick={() => handleModeChange(item)}
+                style={{
+                  padding: '4px 8px',
+                  borderRadius: 6,
+                  border: 'none',
+                  background: active ? 'var(--surface)' : 'transparent',
+                  color: active ? 'var(--text)' : 'var(--text-3)',
+                  fontSize: 11,
+                  fontWeight: active ? 500 : 400,
+                  cursor: 'pointer',
+                  boxShadow: active ? 'var(--shadow-xs)' : 'none',
+                }}
+              >
+                {item === 'edit' ? '编辑' : '预览'}
+              </button>
+            )
+          })}
+        </div>
+      </div>
+
+      {mode === 'edit' && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+            flexWrap: 'wrap',
+            padding: '7px 8px',
+            borderRadius: 10,
+            border: '1px solid var(--border-subtle)',
+            background: 'var(--surface-2)',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            {NOTE_TEMPLATES.map((template) => (
+              <button
+                key={template.id}
+                type="button"
+                onClick={() => handleInsertTemplate(template.text)}
+                disabled={loading}
+                title={`插入${template.label}段落`}
+                style={{
+                  padding: '4px 8px',
+                  borderRadius: 7,
+                  border: '1px solid var(--border-subtle)',
+                  background: 'var(--surface)',
+                  color: 'var(--text-2)',
+                  fontSize: 11,
+                  fontWeight: 500,
+                  cursor: loading ? 'default' : 'pointer',
+                  opacity: loading ? 0.5 : 1,
+                  transition: 'all 0.15s',
+                }}
+                onMouseEnter={(e) => {
+                  if (loading) return
+                  ;(e.currentTarget as HTMLElement).style.borderColor =
+                    'rgba(var(--primary-rgb),0.24)'
+                  ;(e.currentTarget as HTMLElement).style.color = 'var(--primary)'
+                }}
+                onMouseLeave={(e) => {
+                  ;(e.currentTarget as HTMLElement).style.borderColor = 'var(--border-subtle)'
+                  ;(e.currentTarget as HTMLElement).style.color = 'var(--text-2)'
+                }}
+              >
+                {template.label}
+              </button>
+            ))}
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+            {(speech.interimTranscript || speechError) && (
+              <span
+                title={speech.interimTranscript || speechError || undefined}
+                style={{
+                  maxWidth: 180,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                  fontSize: 11,
+                  color: speechError ? 'var(--danger)' : 'var(--primary)',
+                }}
+              >
+                {speech.interimTranscript ? `正在识别：${speech.interimTranscript}` : speechError}
+              </span>
+            )}
+            <SpeechInputButton
+              supported={speech.supported}
+              listening={speech.listening}
+              disabled={loading}
+              onToggle={speech.toggle}
+            />
+          </div>
+        </div>
+      )}
+
+      {mode === 'edit' ? (
+        <textarea
+          ref={textareaRef}
+          value={content}
+          onChange={(e) => setContent(e.target.value)}
+          disabled={loading}
+          placeholder="记录自己的理解、易错点、面试表达、下次要追问的问题…"
+          rows={6}
+          style={{
+            width: '100%',
+            minHeight: embedded ? 'min(52dvh, 520px)' : 160,
+            resize: 'vertical',
+            padding: '12px 13px',
+            borderRadius: 10,
+            border: '1px solid var(--border)',
+            background: 'var(--surface-2)',
+            color: 'var(--text)',
+            outline: 'none',
+            fontSize: 13,
+            lineHeight: 1.65,
+            fontFamily: 'var(--font-sans)',
+            flex: embedded ? 1 : undefined,
+          }}
+          onFocus={(e) => {
+            e.currentTarget.style.borderColor = 'var(--primary)'
+            e.currentTarget.style.boxShadow = '0 0 0 3px var(--primary-light)'
+          }}
+          onBlur={(e) => {
+            e.currentTarget.style.borderColor = 'var(--border)'
+            e.currentTarget.style.boxShadow = 'none'
+          }}
+        />
+      ) : content.trim() ? (
+        <div
+          className="prose"
+          style={{
+            minHeight: embedded ? 'min(52dvh, 520px)' : 160,
+            padding: '12px 13px',
+            borderRadius: 10,
+            border: '1px solid var(--border-subtle)',
+            background: 'var(--surface-2)',
+            fontSize: 13,
+          }}
+        >
+          <MarkdownRenderer content={content} />
+        </div>
+      ) : (
+        <div
+          style={{
+            minHeight: embedded ? 'min(52dvh, 520px)' : 160,
+            padding: '12px 13px',
+            borderRadius: 10,
+            border: '1px dashed var(--border)',
+            background: 'var(--surface-2)',
+            color: 'var(--text-3)',
+            fontSize: 13,
+            display: 'flex',
+            alignItems: 'center',
+          }}
+        >
+          暂无笔记
+        </div>
+      )}
+
+      {embedded && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            fontSize: 11,
+            color: 'var(--text-3)',
+          }}
+        >
+          <span>{saveStatus === 'saving' ? '正在自动保存' : 'Markdown'}</span>
+          <span style={{ fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}>
+            {noteLength.toLocaleString()} 字
+          </span>
+        </div>
+      )}
+    </div>
+  )
+}
+
+interface NoteDrawerProps {
+  open: boolean
+  onClose: () => void
+  question: Question
+  refreshKey: number
+  onContentStateChange: (hasContent: boolean) => void
+}
+
+function NoteDrawer({
+  open,
+  onClose,
+  question,
+  refreshKey,
+  onContentStateChange,
+}: NoteDrawerProps) {
+  const panelRef = useRef<HTMLElement>(null)
+
+  useEffect(() => {
+    if (!open) return
+    document.body.style.overflow = 'hidden'
+    return () => {
+      document.body.style.overflow = ''
+    }
+  }, [open])
+
+  useEffect(() => {
+    if (!open) return
+    const t = window.setTimeout(() => panelRef.current?.focus(), 0)
+    return () => window.clearTimeout(t)
+  }, [open])
+
+  useEffect(() => {
+    if (!open) return
+    const handler = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', handler)
+    return () => window.removeEventListener('keydown', handler)
+  }, [open, onClose])
+
+  if (!open) return null
+
+  return (
+    <>
+      <button
+        type="button"
+        aria-label="关闭题目笔记"
+        onClick={onClose}
+        style={{
+          position: 'fixed',
+          inset: 0,
+          zIndex: 169,
+          background: 'rgba(0,0,0,0.28)',
+          backdropFilter: 'blur(2px)',
+          WebkitBackdropFilter: 'blur(2px)',
+          border: 'none',
+          padding: 0,
+          margin: 0,
+          cursor: 'pointer',
+          animation: 'fade-in 0.16s var(--ease-out) both',
+        }}
+      />
+      <aside
+        ref={panelRef}
+        className="note-drawer-panel"
+        role="dialog"
+        aria-modal="true"
+        aria-label="题目笔记"
+        tabIndex={-1}
+        style={{
+          position: 'fixed',
+          top: 0,
+          right: 0,
+          bottom: 0,
+          zIndex: 170,
+          width: 'min(420px, 100vw)',
+          background: 'var(--surface)',
+          borderLeft: '1px solid var(--border-subtle)',
+          boxShadow: 'var(--shadow-xl)',
+          display: 'flex',
+          flexDirection: 'column',
+          animation: 'drawer-slide-in 0.2s var(--ease-out) both',
+        }}
+      >
+        <div
+          style={{
+            padding: '14px 16px',
+            borderBottom: '1px solid var(--border-subtle)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+            flexShrink: 0,
+          }}
+        >
+          <div style={{ minWidth: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <p style={{ fontSize: 14, fontWeight: 600, color: 'var(--text)' }}>题目笔记</p>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <Kbd>N</Kbd>
+                <Kbd>Esc</Kbd>
+              </span>
+            </div>
+            <p
+              style={{
+                fontSize: 12,
+                color: 'var(--text-3)',
+                marginTop: 3,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {question.question}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭题目笔记"
+            style={{
+              width: 30,
+              height: 30,
+              borderRadius: 8,
+              border: 'none',
+              background: 'transparent',
+              color: 'var(--text-3)',
+              cursor: 'pointer',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              flexShrink: 0,
+            }}
+            onMouseEnter={(e) => {
+              ;(e.currentTarget as HTMLElement).style.background = 'var(--surface-2)'
+              ;(e.currentTarget as HTMLElement).style.color = 'var(--text)'
+            }}
+            onMouseLeave={(e) => {
+              ;(e.currentTarget as HTMLElement).style.background = 'transparent'
+              ;(e.currentTarget as HTMLElement).style.color = 'var(--text-3)'
+            }}
+          >
+            <svg
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.2"
+              strokeLinecap="round"
+            >
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
+        </div>
+
+        <div
+          style={{
+            flex: 1,
+            minHeight: 0,
+            overflowY: 'auto',
+            padding: 16,
+            display: 'flex',
+            flexDirection: 'column',
+          }}
+        >
+          <QuestionNotes
+            questionId={question.id}
+            refreshKey={refreshKey}
+            embedded
+            autoFocus
+            onContentStateChange={onContentStateChange}
+          />
+        </div>
+      </aside>
+    </>
+  )
+}
+
+function AnswerAIButton({
+  title,
+  active = false,
+  onClick,
+  children,
+}: {
+  title: string
+  active?: boolean
+  onClick: () => void
+  children: React.ReactNode
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={title}
+      title={title}
+      style={{
+        width: 28,
+        height: 28,
+        borderRadius: 8,
+        border: '1px solid',
+        borderColor: active ? 'rgba(var(--primary-rgb),0.3)' : 'transparent',
+        background: active ? 'rgba(var(--primary-rgb),0.08)' : 'transparent',
+        color: active ? 'var(--primary)' : 'var(--text-3)',
+        cursor: 'pointer',
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        transition: 'all 0.15s',
+      }}
+      onMouseEnter={(e) => {
+        ;(e.currentTarget as HTMLElement).style.borderColor = 'rgba(var(--primary-rgb),0.28)'
+        ;(e.currentTarget as HTMLElement).style.background = 'rgba(var(--primary-rgb),0.08)'
+        ;(e.currentTarget as HTMLElement).style.color = 'var(--primary)'
+      }}
+      onMouseLeave={(e) => {
+        ;(e.currentTarget as HTMLElement).style.borderColor = active
+          ? 'rgba(var(--primary-rgb),0.3)'
+          : 'transparent'
+        ;(e.currentTarget as HTMLElement).style.background = active
+          ? 'rgba(var(--primary-rgb),0.08)'
+          : 'transparent'
+        ;(e.currentTarget as HTMLElement).style.color = active ? 'var(--primary)' : 'var(--text-3)'
+      }}
+    >
+      {children}
+    </button>
+  )
+}
+
+// ─── AI Drawer ────────────────────────────────────────────────────────────────
+// Fixed right drawer — never affects main content width
+
+interface AIDrawerProps {
+  open: boolean
+  onClose: () => void
+  question: NonNullable<ReturnType<typeof useQuestion>['question']>
+  answerVisible: boolean
+  onOpenSettings: () => void
+  initialPrompt?: { id: string; questionId: string; text: string } | null
+  onInitialPromptConsumed?: (id: string) => void
+}
+
+function AIDrawer({
+  open,
+  onClose,
+  question,
+  answerVisible,
+  onOpenSettings,
+  initialPrompt = null,
+  onInitialPromptConsumed,
+}: AIDrawerProps) {
+  const { config } = useAIStore()
+
+  // Lock body scroll on mobile when open
+  useEffect(() => {
+    if (open && window.innerWidth < 1024) {
+      document.body.style.overflow = 'hidden'
+    }
+    return () => {
+      document.body.style.overflow = ''
+    }
+  }, [open])
+
+  // Esc key to close
+  useEffect(() => {
+    if (!open) return
+    const handler = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', handler)
+    return () => window.removeEventListener('keydown', handler)
+  }, [open, onClose])
+
+  return (
+    <>
+      {/* Mobile backdrop */}
+      {open && (
+        <button
+          type="button"
+          aria-label="关闭 AI 助手"
+          onClick={onClose}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 149,
+            background: 'rgba(0,0,0,0.35)',
+            backdropFilter: 'blur(2px)',
+            WebkitBackdropFilter: 'blur(2px)',
+            animation: 'fade-in 0.18s var(--ease-out) both',
+            border: 'none',
+            padding: 0,
+            margin: 0,
+            cursor: 'pointer',
+          }}
+          className="ai-drawer-backdrop"
+        />
+      )}
+
+      {/* Drawer panel */}
+      <div
+        aria-hidden={!open}
+        style={{
+          position: 'fixed',
+          top: 'var(--navbar-h)',
+          right: 0,
+          bottom: 0,
+          zIndex: 150,
+          width: 'min(420px, 100vw)',
+          background: 'var(--surface)',
+          borderLeft: '1px solid var(--border-subtle)',
+          boxShadow: open ? 'var(--shadow-xl)' : 'none',
+          transform: open ? 'translateX(0)' : 'translateX(100%)',
+          transition: 'transform 0.28s var(--ease-out), box-shadow 0.28s',
+          visibility: open ? 'visible' : 'hidden',
+          pointerEvents: open ? 'auto' : 'none',
+          display: 'flex',
+          flexDirection: 'column',
+          overflow: 'hidden',
+        }}
+      >
+        {/* Drawer header — single, unified, no duplicate inside AIPanel */}
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            padding: '11px 14px',
+            borderBottom: '1px solid var(--border-subtle)',
+            flexShrink: 0,
+            background: 'var(--surface)',
+          }}
+        >
+          {/* Left: icon + title + model badge */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+            <div
+              style={{
+                width: 26,
+                height: 26,
+                borderRadius: 8,
+                background: 'var(--primary-light)',
+                color: 'var(--primary)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                flexShrink: 0,
+              }}
+            >
+              <svg
+                width="13"
+                height="13"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <path d="M12 2a2 2 0 0 1 2 2c0 .74-.4 1.39-1 1.73V7h1a7 7 0 0 1 7 7h1a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-1v1a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-1H2a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1h1a7 7 0 0 1 7-7h1V5.73c-.6-.34-1-.99-1-1.73a2 2 0 0 1 2-2z" />
+                <circle cx="7.5" cy="14.5" r="1.5" />
+                <circle cx="16.5" cy="14.5" r="1.5" />
+              </svg>
+            </div>
+            <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--text)', flexShrink: 0 }}>
+              AI 助手
+            </span>
+            {config.model && (
+              <span
+                style={{
+                  fontSize: 10,
+                  padding: '1px 6px',
+                  borderRadius: 4,
+                  background: 'var(--surface-3)',
+                  color: 'var(--text-3)',
+                  border: '1px solid var(--border-subtle)',
+                  fontFamily: 'var(--font-mono)',
+                  maxWidth: 110,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {config.model}
+              </span>
+            )}
+          </div>
+
+          {/* Right: Esc hint + close */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+            {/* Esc hint — desktop only */}
+            <span
+              style={{
+                fontSize: 10,
+                color: 'var(--text-3)',
+                padding: '2px 5px',
+                borderRadius: 4,
+                border: '1px solid var(--border-subtle)',
+                background: 'var(--surface-2)',
+                fontFamily: 'var(--font-mono)',
+                lineHeight: 1.4,
+              }}
+              className="hidden-mobile"
+            >
+              Esc
+            </span>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="关闭 AI 助手"
+              style={{
+                width: 28,
+                height: 28,
+                borderRadius: 7,
+                border: 'none',
+                background: 'transparent',
+                color: 'var(--text-3)',
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                transition: 'all 0.15s',
+              }}
+              onMouseEnter={(e) => {
+                ;(e.currentTarget as HTMLElement).style.background = 'var(--surface-2)'
+                ;(e.currentTarget as HTMLElement).style.color = 'var(--text)'
+              }}
+              onMouseLeave={(e) => {
+                ;(e.currentTarget as HTMLElement).style.background = 'transparent'
+                ;(e.currentTarget as HTMLElement).style.color = 'var(--text-3)'
+              }}
+            >
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+              >
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        {/* AI Panel content — headless=true so it doesn't render its own header */}
+        <div style={{ flex: 1, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
+          <AIPanelWithStyles
+            question={question}
+            answerVisible={answerVisible}
+            onOpenSettings={onOpenSettings}
+            headless
+            initialPrompt={initialPrompt}
+            onInitialPromptConsumed={onInitialPromptConsumed}
+          />
+        </div>
+      </div>
+    </>
+  )
+}
+
+// ─── Main Page ────────────────────────────────────────────────────────────────
+
+export default function QuestionDetail() {
+  const { id } = useParams<{ id: string }>()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const navigate = useNavigate()
+
+  const { question, loading } = useQuestion(id)
+  const { allQuestions } = useQuestions()
+  const { records, getStatus, setStatus, getRecord, studyMode, streak, incrementStreak } =
+    useStudyStore()
+  const { config: aiConfig } = useAIStore()
+
+  const [answerVisible, setAnswerVisible] = useState(false)
+  const [marking, setMarking] = useState(false)
+  const [justMarked, setJustMarked] = useState<StudyStatus | null>(null)
+  const [lastPressedKey, setLastPressedKey] = useState<'1' | '2' | '3' | null>(null)
+  const [aiDrawerOpen, setAiDrawerOpen] = useState(false)
+  const [aiInitialPrompt, setAiInitialPrompt] = useState<{
+    id: string
+    questionId: string
+    text: string
+  } | null>(null)
+  const [noteDrawerOpen, setNoteDrawerOpen] = useState(false)
+  const [hasNote, setHasNote] = useState(false)
+  const [starred, setStarred] = useState(false)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [celebrationStreak, setCelebrationStreak] = useState(0)
+  const [sessionFinished, setSessionFinished] = useState(false)
+  const [noteRefreshKey, setNoteRefreshKey] = useState(0)
+  const answerRef = useRef<HTMLDivElement>(null)
+  const markingRef = useRef(false)
+
+  // Session context (from ?ids=... or a larger ?session=... stored in sessionStorage)
+  const sessionKey = searchParams.get('session')
+  const inlineSessionIds = useMemo(
+    () => searchParams.get('ids')?.split(',').filter(Boolean) ?? [],
+    [searchParams],
+  )
+  const [storedSessionIds, setStoredSessionIds] = useState<string[]>(() =>
+    readPracticeSession(sessionKey),
+  )
+
+  const openAIWithPreset = useCallback(
+    (preset: 'question' | 'concept') => {
+      if (!question) return
+
+      const text =
+        preset === 'question'
+          ? '请围绕这道题做一次面试题讲解：先拆解题目在问什么，再指出考察点，最后给出适合口述的答题思路。'
+          : '请讲解这道题背后的核心知识点：按知识框架、关键机制、常见误区和面试延展来组织。'
+
+      setAiInitialPrompt({
+        id: `${preset}-${question.id}-${Date.now()}`,
+        questionId: question.id,
+        text,
+      })
+      setAiDrawerOpen(true)
+    },
+    [question],
+  )
+
+  const handleAIInitialPromptConsumed = useCallback((promptId: string) => {
+    setAiInitialPrompt((current) => (current?.id === promptId ? null : current))
+  }, [])
+
+  useEffect(() => {
+    setStoredSessionIds(readPracticeSession(sessionKey))
+  }, [sessionKey])
+
+  const sessionIds = inlineSessionIds.length > 0 ? inlineSessionIds : storedSessionIds
+  const isInSession = sessionIds.length > 0
+  const sessionIndex = isInSession ? sessionIds.indexOf(id ?? '') : -1
+  const sessionSearch = sessionKey
+    ? `?session=${sessionKey}`
+    : sessionIds.length > 0
+      ? `?ids=${sessionIds.join(',')}`
+      : ''
+  const sessionIdentity = sessionKey
+    ? `session:${sessionKey}`
+    : inlineSessionIds.length > 0
+      ? `ids:${inlineSessionIds.join(',')}`
+      : 'browse'
+
+  // Adjacent IDs from the full question list (for non-session browsing)
+  // Sorted same as default list order (insertion order = file order by id)
+  const { prevIdByList, nextIdByList } = useMemo(() => {
+    if (!id || allQuestions.length === 0) return { prevIdByList: null, nextIdByList: null }
+    // Filter to same module so ← → stays within module context
+    const sameModule = question
+      ? allQuestions.filter((q) => q.module === question.module)
+      : allQuestions
+    const idx = sameModule.findIndex((q) => q.id === id)
+    if (idx === -1) return { prevIdByList: null, nextIdByList: null }
+    return {
+      prevIdByList: idx > 0 ? sameModule[idx - 1].id : null,
+      nextIdByList: idx < sameModule.length - 1 ? sameModule[idx + 1].id : null,
+    }
+  }, [id, allQuestions, question])
+
+  const prevId = isInSession
+    ? sessionIndex > 0
+      ? sessionIds[sessionIndex - 1]
+      : null
+    : (searchParams.get('prev') ?? prevIdByList)
+  const nextId = isInSession
+    ? sessionIndex >= 0 && sessionIndex < sessionIds.length - 1
+      ? sessionIds[sessionIndex + 1]
+      : null
+    : (searchParams.get('next') ?? nextIdByList)
+  const sessionCurrent = sessionIndex + 1
+  const sessionTotal = sessionIds.length
+
+  const sessionStats = useMemo(() => {
+    const counts = { mastered: 0, review: 0, unlearned: 0 }
+    const retryIds: string[] = []
+
+    for (const qid of sessionIds) {
+      const status = records[qid]?.status ?? 'unlearned'
+      counts[status]++
+      if (status !== 'mastered') retryIds.push(qid)
+    }
+
+    return {
+      ...counts,
+      total: sessionIds.length,
+      retryIds,
+    }
+  }, [records, sessionIds])
+
+  const relatedPracticeItems = useMemo(() => {
+    if (!question || allQuestions.length === 0) return []
+
+    const currentTags = new Set(question.tags.map((tag) => tag.toLowerCase()))
+    const statusRank: Record<StudyStatus, number> = {
+      review: 2,
+      unlearned: 1,
+      mastered: 0,
+    }
+
+    return allQuestions
+      .filter((candidate) => candidate.id !== question.id)
+      .map((candidate) => {
+        const matchedTags = candidate.tags.filter((tag) => currentTags.has(tag.toLowerCase()))
+        const status = records[candidate.id]?.status ?? 'unlearned'
+        const sameModule = candidate.module === question.module
+        const sameDifficulty = candidate.difficulty === question.difficulty
+        const score =
+          matchedTags.length * 8 +
+          (sameModule ? 5 : 0) +
+          (sameDifficulty ? 2 : 0) +
+          statusRank[status] * 3
+
+        return {
+          question: candidate,
+          status,
+          matchedTags,
+          score,
+        }
+      })
+      .filter((item) => item.score >= 5)
+      .sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score
+        if (statusRank[b.status] !== statusRank[a.status]) {
+          return statusRank[b.status] - statusRank[a.status]
+        }
+        return a.question.id.localeCompare(b.question.id)
+      })
+      .slice(0, 5)
+  }, [allQuestions, question, records])
+
+  const shouldAutoRevealAnswer = studyMode === 'memory-only'
+
+  // Reset when the question or practice session changes. A retry session can
+  // legitimately restart from the same question id with a new session key.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: sessionIdentity intentionally resets state when the same question restarts in a new practice session.
+  useEffect(() => {
+    markingRef.current = false
+    setMarking(false)
+    setAnswerVisible(shouldAutoRevealAnswer)
+    setJustMarked(null)
+    setLastPressedKey(null)
+    setAiInitialPrompt(null)
+    setSessionFinished(false)
+    setNoteDrawerOpen(false)
+    window.scrollTo({ top: 0, behavior: 'auto' })
+    // Clear per-question session review guard so the new question starts fresh
+    return () => {
+      if (id) clearSessionReview(id)
+    }
+  }, [id, sessionIdentity, shouldAutoRevealAnswer])
+
+  useEffect(() => {
+    if (searchParams.get('note') !== '1') return
+    setNoteDrawerOpen(true)
+
+    const nextParams = new URLSearchParams(searchParams)
+    nextParams.delete('note')
+    setSearchParams(nextParams, { replace: true })
+  }, [searchParams, setSearchParams])
+
+  useEffect(() => {
+    let cancelled = false
+    if (!id) {
+      setHasNote(false)
+      return
+    }
+
+    getQuestionNote(id)
+      .then((note) => {
+        if (!cancelled) setHasNote(Boolean(note?.content.trim()))
+      })
+      .catch(() => {
+        if (!cancelled) setHasNote(false)
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [id])
+
+  useEffect(() => {
+    let cancelled = false
+    if (!id) {
+      setStarred(false)
+      return
+    }
+
+    getQuestionFlag(id)
+      .then((flag) => {
+        if (!cancelled) setStarred(Boolean(flag?.starred))
+      })
+      .catch(() => {
+        if (!cancelled) setStarred(false)
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [id])
+
+  const currentStatus = id ? getStatus(id) : 'unlearned'
+  const record = id ? getRecord(id) : undefined
+
+  const handleSetStatus = useCallback(
+    async (status: StudyStatus, key?: '1' | '2' | '3') => {
+      if (!id || markingRef.current) return
+      markingRef.current = true
+      setMarking(true)
+      setJustMarked(status)
+      if (key) setLastPressedKey(key)
+
+      try {
+        await setStatus(id, status)
+
+        // Increment streak and trigger celebration if milestone hit
+        incrementStreak()
+        const newStreak = streak.currentStreak + 1
+        const milestones = [3, 5, 10, 20, 50]
+        if (milestones.includes(newStreak)) {
+          setCelebrationStreak(newStreak)
+        }
+
+        if (isInSession && nextId) {
+          setTimeout(() => {
+            navigate(`/questions/${nextId}${sessionSearch}`)
+          }, 600)
+        } else if (isInSession) {
+          setSessionFinished(true)
+        }
+      } finally {
+        markingRef.current = false
+        setMarking(false)
+      }
+    },
+    [
+      id,
+      setStatus,
+      isInSession,
+      nextId,
+      navigate,
+      sessionSearch,
+      incrementStreak,
+      streak.currentStreak,
+    ],
+  )
+
+  const handleRevealAnswer = useCallback(() => {
+    setAnswerVisible(true)
+    setJustMarked(null)
+    setLastPressedKey(null)
+  }, [])
+
+  const navigateTo = useCallback(
+    (targetId: string | null | undefined) => {
+      if (!targetId) return
+      navigate(`/questions/${targetId}${sessionSearch}`)
+    },
+    [navigate, sessionSearch],
+  )
+
+  const handleRetrySession = useCallback(() => {
+    if (sessionStats.retryIds.length === 0) return
+    for (const retryId of sessionStats.retryIds) {
+      clearSessionReview(retryId)
+    }
+    markingRef.current = false
+    setMarking(false)
+    setAnswerVisible(shouldAutoRevealAnswer)
+    setJustMarked(null)
+    setLastPressedKey(null)
+    setAiInitialPrompt(null)
+    setSessionFinished(false)
+    window.scrollTo({ top: 0, behavior: 'auto' })
+    navigate(createPracticeSessionPath(sessionStats.retryIds[0], sessionStats.retryIds))
+  }, [navigate, sessionStats.retryIds, shouldAutoRevealAnswer])
+
+  const handleStartRelatedPractice = useCallback(() => {
+    const ids = relatedPracticeItems.map((item) => item.question.id)
+    if (ids.length === 0) return
+    navigate(createPracticeSessionPath(ids[0], ids))
+  }, [navigate, relatedPracticeItems])
+
+  const handleNoteSaved = useCallback(() => {
+    setHasNote(true)
+    setNoteRefreshKey((value) => value + 1)
+  }, [])
+
+  const handleToggleStarred = useCallback(async () => {
+    if (!id) return
+    const next = !starred
+    setStarred(next)
+    try {
+      await setQuestionStarred(id, next)
+    } catch {
+      setStarred(!next)
+    }
+  }, [id, starred])
+
+  const showSessionSummary =
+    isInSession && !nextId && answerVisible && (sessionFinished || currentStatus !== 'unlearned')
+  const showRelatedPractice =
+    answerVisible && relatedPracticeItems.length > 0 && (!isInSession || showSessionSummary)
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      if (e.repeat) return
+      if (isEditableTarget(e.target)) return
+      if (settingsOpen || aiDrawerOpen) return
+      if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'n') {
+        e.preventDefault()
+        setNoteDrawerOpen((open) => !open)
+        return
+      }
+      if (!noteDrawerOpen && !e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'a') {
+        e.preventDefault()
+        setAiDrawerOpen(true)
+        return
+      }
+      if (noteDrawerOpen) return
+      if (markingRef.current) return
+
+      switch (e.key) {
+        case ' ':
+          e.preventDefault()
+          if (!answerVisible) handleRevealAnswer()
+          break
+        case '1':
+          if (answerVisible) handleSetStatus('review', '1')
+          break
+        case '2':
+          if (answerVisible) handleSetStatus('review', '2')
+          break
+        case '3':
+          if (answerVisible) handleSetStatus('mastered', '3')
+          break
+        case 'ArrowRight':
+          e.preventDefault()
+          navigateTo(nextId)
+          break
+        case 'ArrowLeft':
+          e.preventDefault()
+          navigateTo(prevId)
+          break
+        default:
+          break
+      }
+    }
+    window.addEventListener('keydown', handler)
+    return () => window.removeEventListener('keydown', handler)
+  }, [
+    answerVisible,
+    handleRevealAnswer,
+    handleSetStatus,
+    navigateTo,
+    nextId,
+    prevId,
+    aiDrawerOpen,
+    noteDrawerOpen,
+    settingsOpen,
+  ])
+
+  // ── Loading ──────────────────────────────────────────────────────────────
+
+  if (loading) {
+    return (
+      <div
+        className="page-container animate-fade-in"
+        style={{ maxWidth: 760, display: 'flex', flexDirection: 'column', gap: 16 }}
+      >
+        <Skeleton width={180} height={13} />
+        <div
+          className="card"
+          style={{ padding: 24, display: 'flex', flexDirection: 'column', gap: 14 }}
+        >
+          <div style={{ display: 'flex', gap: 8 }}>
+            <Skeleton width={60} height={22} rounded="md" />
+            <Skeleton width={48} height={22} rounded="md" />
+          </div>
+          <Skeleton width="80%" height={20} />
+          <Skeleton width="60%" height={20} />
+          <Skeleton width="70%" height={20} />
+        </div>
+      </div>
+    )
+  }
+
+  if (!question) {
+    return (
+      <div className="page-container" style={{ maxWidth: 760 }}>
+        <div className="card" style={{ padding: '48px 24px', textAlign: 'center' }}>
+          <p style={{ fontWeight: 600, color: 'var(--text)', marginBottom: 8 }}>找不到该题目</p>
+          <p style={{ fontSize: 13, color: 'var(--text-3)', marginBottom: 24 }}>题目 ID: {id}</p>
+          <Link to="/questions">
+            <Button variant="primary" size="sm">
+              返回题库
+            </Button>
+          </Link>
+        </div>
+      </div>
+    )
+  }
+
+  const diffStyle = DIFFICULTY_STYLES[question.difficulty]
+  const isAiEnabled = aiConfig.enabled && aiConfig.apiKey.trim().length > 0
+
+  // Derived from studyMode
+  const showAnswerInputAbove = studyMode === 'answer-first'
+  const showAnswerInputInside = studyMode === 'answer-alongside'
+  const hideAnswerInput = studyMode === 'memory-only'
+
+  // ── Render ───────────────────────────────────────────────────────────────
+
+  return (
+    <>
+      {/* ── Main content — always max-width 760, never changes ── */}
+      <div
+        className="page-container"
+        style={{ maxWidth: 760, display: 'flex', flexDirection: 'column', gap: 16 }}
+      >
+        {/* Breadcrumb / Session progress */}
+        <div className="animate-fade-in">
+          {isInSession ? (
+            <SessionProgress
+              current={sessionCurrent}
+              total={sessionTotal}
+              onExit={() => navigate('/practice')}
+            />
+          ) : (
+            <nav
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+                fontSize: 13,
+                color: 'var(--text-3)',
+              }}
+            >
+              <Link
+                to="/questions"
+                style={{
+                  color: 'var(--text-3)',
+                  textDecoration: 'none',
+                  transition: 'color 0.15s',
+                }}
+                onMouseEnter={(e) => {
+                  ;(e.currentTarget as HTMLElement).style.color = 'var(--primary)'
+                }}
+                onMouseLeave={(e) => {
+                  ;(e.currentTarget as HTMLElement).style.color = 'var(--text-3)'
+                }}
+              >
+                题库
+              </Link>
+              <svg
+                width="10"
+                height="10"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                style={{ opacity: 0.4 }}
+              >
+                <polyline points="9 18 15 12 9 6" />
+              </svg>
+              <Link
+                to={`/questions?module=${encodeURIComponent(question.module)}`}
+                style={{
+                  color: 'var(--text-3)',
+                  textDecoration: 'none',
+                  transition: 'color 0.15s',
+                }}
+                onMouseEnter={(e) => {
+                  ;(e.currentTarget as HTMLElement).style.color = 'var(--primary)'
+                }}
+                onMouseLeave={(e) => {
+                  ;(e.currentTarget as HTMLElement).style.color = 'var(--text-3)'
+                }}
+              >
+                {question.module}
+              </Link>
+              <svg
+                width="10"
+                height="10"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                style={{ opacity: 0.4 }}
+              >
+                <polyline points="9 18 15 12 9 6" />
+              </svg>
+              <span
+                style={{
+                  color: 'var(--text-2)',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                  maxWidth: 200,
+                }}
+              >
+                {question.question.slice(0, 30)}…
+              </span>
+            </nav>
+          )}
+        </div>
+
+        {/* Question Card */}
+        <div
+          className="card animate-fade-in stagger-1"
+          style={{ padding: 24, display: 'flex', flexDirection: 'column', gap: 16 }}
+        >
+          {/* Meta row */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <span
+              style={{
+                fontSize: 12,
+                fontWeight: 500,
+                color: 'var(--text-2)',
+                padding: '3px 10px',
+                borderRadius: 6,
+                background: 'var(--surface-3)',
+                border: '1px solid var(--border-subtle)',
+              }}
+            >
+              {question.module}
+            </span>
+
+            <span
+              style={{
+                fontSize: 12,
+                fontWeight: 500,
+                padding: '3px 10px',
+                borderRadius: 6,
+                border: '1px solid',
+                color: diffStyle.color,
+                background: diffStyle.background,
+                borderColor: diffStyle.borderColor,
+              }}
+            >
+              {DIFFICULTY_LABELS[question.difficulty]}
+            </span>
+
+            {question.source && (
+              <span
+                style={{
+                  fontSize: 11,
+                  padding: '2px 8px',
+                  borderRadius: 5,
+                  background: 'var(--primary-light)',
+                  color: 'var(--primary)',
+                  border: '1px solid rgba(var(--primary-rgb),0.2)',
+                }}
+              >
+                {question.source}
+              </span>
+            )}
+
+            {currentStatus !== 'unlearned' && (
+              <span
+                style={{
+                  fontSize: 11,
+                  fontWeight: 500,
+                  padding: '2px 8px',
+                  borderRadius: 5,
+                  background:
+                    currentStatus === 'mastered' ? 'var(--success-light)' : 'var(--warning-light)',
+                  color: currentStatus === 'mastered' ? 'var(--success)' : 'var(--warning)',
+                  border: `1px solid ${currentStatus === 'mastered' ? 'rgba(16,185,129,0.2)' : 'rgba(245,158,11,0.2)'}`,
+                }}
+              >
+                {currentStatus === 'mastered' ? '已掌握' : '待复习'}
+              </span>
+            )}
+
+            <div
+              style={{
+                marginLeft: 'auto',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                flexWrap: 'wrap',
+                justifyContent: 'flex-end',
+              }}
+            >
+              {record && (
+                <span style={{ fontSize: 12, color: 'var(--text-3)' }}>
+                  已复习 {record.reviewCount} 次
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={handleToggleStarred}
+                aria-pressed={starred}
+                aria-label={starred ? '取消重点题' : '标记为重点题'}
+                title={starred ? '取消重点题' : '标记为重点题'}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  width: 28,
+                  height: 28,
+                  padding: 0,
+                  borderRadius: 8,
+                  border: '1px solid',
+                  borderColor: starred ? 'rgba(245,158,11,0.28)' : 'transparent',
+                  background: starred ? 'rgba(245,158,11,0.08)' : 'transparent',
+                  color: starred ? '#b45309' : 'var(--text-3)',
+                  fontSize: 12,
+                  fontWeight: 500,
+                  cursor: 'pointer',
+                  opacity: starred ? 1 : 0.7,
+                  transition: 'all 0.15s',
+                }}
+                onMouseEnter={(e) => {
+                  ;(e.currentTarget as HTMLElement).style.borderColor = 'rgba(245,158,11,0.32)'
+                  ;(e.currentTarget as HTMLElement).style.background = 'rgba(245,158,11,0.1)'
+                  ;(e.currentTarget as HTMLElement).style.color = '#b45309'
+                  ;(e.currentTarget as HTMLElement).style.opacity = '1'
+                }}
+                onMouseLeave={(e) => {
+                  ;(e.currentTarget as HTMLElement).style.borderColor = starred
+                    ? 'rgba(245,158,11,0.28)'
+                    : 'transparent'
+                  ;(e.currentTarget as HTMLElement).style.background = starred
+                    ? 'rgba(245,158,11,0.08)'
+                    : 'transparent'
+                  ;(e.currentTarget as HTMLElement).style.color = starred
+                    ? '#b45309'
+                    : 'var(--text-3)'
+                  ;(e.currentTarget as HTMLElement).style.opacity = starred ? '1' : '0.7'
+                }}
+              >
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill={starred ? 'currentColor' : 'none'}
+                  stroke="currentColor"
+                  strokeWidth="2.1"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                onClick={() => setNoteDrawerOpen(true)}
+                aria-label={hasNote ? '打开题目笔记' : '添加题目笔记'}
+                title={`${hasNote ? '打开题目笔记' : '添加题目笔记'}（N）`}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  width: 28,
+                  height: 28,
+                  padding: 0,
+                  borderRadius: 8,
+                  border: '1px solid',
+                  borderColor: hasNote ? 'rgba(var(--primary-rgb),0.22)' : 'transparent',
+                  background: hasNote ? 'rgba(var(--primary-rgb),0.07)' : 'transparent',
+                  color: hasNote ? 'var(--primary)' : 'var(--text-3)',
+                  fontSize: 12,
+                  fontWeight: 500,
+                  cursor: 'pointer',
+                  opacity: hasNote ? 1 : 0.7,
+                  transition: 'all 0.15s',
+                }}
+                onMouseEnter={(e) => {
+                  ;(e.currentTarget as HTMLElement).style.borderColor =
+                    'rgba(var(--primary-rgb),0.28)'
+                  ;(e.currentTarget as HTMLElement).style.background =
+                    'rgba(var(--primary-rgb),0.08)'
+                  ;(e.currentTarget as HTMLElement).style.color = 'var(--primary)'
+                  ;(e.currentTarget as HTMLElement).style.opacity = '1'
+                }}
+                onMouseLeave={(e) => {
+                  ;(e.currentTarget as HTMLElement).style.borderColor = hasNote
+                    ? 'rgba(var(--primary-rgb),0.22)'
+                    : 'transparent'
+                  ;(e.currentTarget as HTMLElement).style.background = hasNote
+                    ? 'rgba(var(--primary-rgb),0.07)'
+                    : 'transparent'
+                  ;(e.currentTarget as HTMLElement).style.color = hasNote
+                    ? 'var(--primary)'
+                    : 'var(--text-3)'
+                  ;(e.currentTarget as HTMLElement).style.opacity = hasNote ? '1' : '0.7'
+                }}
+              >
+                <span style={{ position: 'relative', display: 'inline-flex' }}>
+                  <svg
+                    width="13"
+                    height="13"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="M4 19.5V5a2 2 0 0 1 2-2h12v18H6a2 2 0 0 1-2-1.5z" />
+                    <path d="M8 7h6" />
+                    <path d="M8 11h8" />
+                  </svg>
+                  {hasNote && (
+                    <span
+                      style={{
+                        position: 'absolute',
+                        right: -3,
+                        top: -3,
+                        width: 6,
+                        height: 6,
+                        borderRadius: '50%',
+                        background: 'var(--primary)',
+                        border: '1px solid var(--surface)',
+                      }}
+                    />
+                  )}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          {/* Question text */}
+          <h1
+            style={{
+              fontSize: 17,
+              fontWeight: 600,
+              color: 'var(--text)',
+              lineHeight: 1.65,
+              letterSpacing: '-0.005em',
+            }}
+          >
+            {question.question}
+          </h1>
+
+          {/* Tags */}
+          {question.tags.length > 0 && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+              {question.tags.map((tag) => (
+                <span
+                  key={tag}
+                  style={{
+                    fontSize: 11,
+                    padding: '2px 8px',
+                    borderRadius: 5,
+                    border: '1px solid var(--border-subtle)',
+                    color: 'var(--text-3)',
+                  }}
+                >
+                  #{tag}
+                </span>
+              ))}
+            </div>
+          )}
+
+          {/* Reveal button */}
+          {!answerVisible && (
+            <button
+              type="button"
+              onClick={handleRevealAnswer}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 8,
+                width: '100%',
+                padding: '14px',
+                borderRadius: 12,
+                border: '2px dashed var(--border)',
+                background: 'transparent',
+                color: 'var(--text-2)',
+                cursor: 'pointer',
+                fontSize: 14,
+                fontWeight: 500,
+                transition: 'all 0.18s',
+                marginTop: 4,
+              }}
+              onMouseEnter={(e) => {
+                const el = e.currentTarget as HTMLElement
+                el.style.borderColor = 'rgba(var(--primary-rgb),0.5)'
+                el.style.color = 'var(--primary)'
+                el.style.background = 'var(--primary-light)'
+              }}
+              onMouseLeave={(e) => {
+                const el = e.currentTarget as HTMLElement
+                el.style.borderColor = 'var(--border)'
+                el.style.color = 'var(--text-2)'
+                el.style.background = 'transparent'
+              }}
+            >
+              <svg
+                width="15"
+                height="15"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                <circle cx="12" cy="12" r="3" />
+              </svg>
+              查看参考答案
+              <Kbd>Space</Kbd>
+            </button>
+          )}
+        </div>
+
+        {/* ── My Answer Input — shown ABOVE answer card in "answer-first" mode ── */}
+        {showAnswerInputAbove && !hideAnswerInput && (
+          <div className="animate-fade-in stagger-1">
+            <MyAnswerInput
+              key={`answer-above-${id ?? ''}`}
+              questionId={id ?? ''}
+              questionText={question.question}
+              answerText={question.answer}
+              onOpenAIPanel={() => setAiDrawerOpen(true)}
+              onOpenNote={() => setNoteDrawerOpen(true)}
+              isAiEnabled={isAiEnabled}
+              onNoteSaved={handleNoteSaved}
+            />
+          </div>
+        )}
+
+        {/* Answer Card */}
+        {answerVisible && (
+          <div
+            ref={answerRef}
+            className="card animate-scale-in"
+            style={{ padding: 24, display: 'flex', flexDirection: 'column', gap: 20 }}
+          >
+            {/* Answer header */}
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                paddingBottom: 14,
+                borderBottom: '1px solid var(--border-subtle)',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <div
+                  style={{
+                    width: 3,
+                    height: 18,
+                    borderRadius: 99,
+                    background: 'var(--primary)',
+                    flexShrink: 0,
+                  }}
+                />
+                <h2 style={{ fontSize: 13, fontWeight: 600, color: 'var(--text)' }}>参考答案</h2>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                <AnswerAIButton
+                  title={isAiEnabled ? '打开 AI 助手（A）' : 'AI 助手（请先配置，快捷键 A）'}
+                  active={aiDrawerOpen}
+                  onClick={() => setAiDrawerOpen(true)}
+                >
+                  <svg
+                    width="13"
+                    height="13"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="M12 2a2 2 0 0 1 2 2c0 .74-.4 1.39-1 1.73V7h1a7 7 0 0 1 7 7h1a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-1v1a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-1H2a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1h1a7 7 0 0 1 7-7h1V5.73c-.6-.34-1-.99-1-1.73a2 2 0 0 1 2-2z" />
+                    <circle cx="7.5" cy="14.5" r="1.5" />
+                    <circle cx="16.5" cy="14.5" r="1.5" />
+                  </svg>
+                </AnswerAIButton>
+                <AnswerAIButton
+                  title={isAiEnabled ? '讲解题目' : '讲解题目（请先配置 AI）'}
+                  onClick={() => openAIWithPreset('question')}
+                >
+                  <svg
+                    width="13"
+                    height="13"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <circle cx="12" cy="12" r="10" />
+                    <path d="M9.1 9a3 3 0 1 1 4.9 2.3c-.9.6-1.4 1.2-1.4 2.4" />
+                    <line x1="12" y1="17" x2="12.01" y2="17" />
+                  </svg>
+                </AnswerAIButton>
+                <AnswerAIButton
+                  title={isAiEnabled ? '讲解知识点' : '讲解知识点（请先配置 AI）'}
+                  onClick={() => openAIWithPreset('concept')}
+                >
+                  <svg
+                    width="13"
+                    height="13"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.1"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="M4 19.5V5a2 2 0 0 1 2-2h12v18H6a2 2 0 0 1-2-1.5z" />
+                    <path d="M8 7h6" />
+                    <path d="M8 11h8" />
+                  </svg>
+                </AnswerAIButton>
+              </div>
+            </div>
+
+            {/* Markdown answer */}
+            <div className="prose" style={{ minWidth: 0 }}>
+              <MarkdownRenderer content={question.answer} />
+            </div>
+
+            {/* Status actions */}
+            <div
+              style={{
+                paddingTop: 16,
+                borderTop: '1px solid var(--border-subtle)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 12,
+              }}
+            >
+              <p style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-2)' }}>你掌握了吗？</p>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <StatusButton
+                  onClick={() => handleSetStatus('review', '1')}
+                  label="没掌握"
+                  sublabel="加入待复习"
+                  variant="danger"
+                  kbd="1"
+                  active={
+                    (justMarked === 'review' && lastPressedKey === '1') ||
+                    (currentStatus === 'review' &&
+                      lastPressedKey !== '2' &&
+                      justMarked !== 'review')
+                  }
+                  disabled={marking}
+                />
+                <StatusButton
+                  onClick={() => handleSetStatus('review', '2')}
+                  label="大概会"
+                  sublabel="还需巩固"
+                  variant="warning"
+                  kbd="2"
+                  active={justMarked === 'review' && lastPressedKey === '2'}
+                  disabled={marking}
+                />
+                <StatusButton
+                  onClick={() => handleSetStatus('mastered', '3')}
+                  label="完全掌握"
+                  sublabel="不再推荐"
+                  variant="success"
+                  kbd="3"
+                  active={justMarked === 'mastered' || currentStatus === 'mastered'}
+                  disabled={marking}
+                />
+              </div>
+
+              {marking && (
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 8,
+                    fontSize: 12,
+                    color: 'var(--text-3)',
+                  }}
+                >
+                  <Spinner size="sm" />
+                  <span>保存中…</span>
+                </div>
+              )}
+            </div>
+
+            {/* ── My Answer Input — "answer-alongside" mode: compact inside answer card ── */}
+            {showAnswerInputInside && !hideAnswerInput && (
+              <MyAnswerInput
+                key={`answer-inside-${id ?? ''}`}
+                questionId={id ?? ''}
+                questionText={question.question}
+                answerText={question.answer}
+                onOpenAIPanel={() => setAiDrawerOpen(true)}
+                onOpenNote={() => setNoteDrawerOpen(true)}
+                isAiEnabled={isAiEnabled}
+                onNoteSaved={handleNoteSaved}
+                compact
+              />
+            )}
+          </div>
+        )}
+
+        {showSessionSummary && (
+          <SessionCompletionCard
+            mastered={sessionStats.mastered}
+            review={sessionStats.review}
+            unlearned={sessionStats.unlearned}
+            total={sessionStats.total}
+            retryCount={sessionStats.retryIds.length}
+            onRetry={handleRetrySession}
+            onBackToPractice={() => navigate('/practice')}
+            onDashboard={() => navigate('/')}
+          />
+        )}
+
+        {showRelatedPractice && (
+          <RelatedPracticeCard
+            items={relatedPracticeItems}
+            onStartPractice={handleStartRelatedPractice}
+          />
+        )}
+
+        {/* ── Streak counter pill (always visible when streak > 0) ── */}
+        {streak.currentStreak >= 2 && (
+          <div
+            className="animate-fade-in"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 6,
+              padding: '5px 12px',
+              borderRadius: 99,
+              background: 'var(--surface-2)',
+              border: '1px solid var(--border-subtle)',
+              width: 'fit-content',
+              fontSize: 12,
+              color: 'var(--text-2)',
+            }}
+          >
+            <span style={{ fontSize: 16 }}>🔥</span>
+            <span
+              style={{ fontWeight: 600, color: 'var(--text)', fontVariantNumeric: 'tabular-nums' }}
+            >
+              {streak.currentStreak}
+            </span>
+            <span>连击</span>
+            {streak.bestStreak > streak.currentStreak && (
+              <span style={{ fontSize: 11, color: 'var(--text-3)', marginLeft: 2 }}>
+                最高 {streak.bestStreak}
+              </span>
+            )}
+            <span style={{ fontSize: 11, color: 'var(--text-3)', marginLeft: 2 }}>
+              · 今日 {streak.todayCount} 题
+            </span>
+          </div>
+        )}
+
+        {/* Keyboard shortcuts */}
+        <div className="animate-fade-in stagger-3">
+          <ShortcutHints answerVisible={answerVisible} />
+        </div>
+
+        {/* Navigation */}
+        <div
+          className="animate-fade-in stagger-4"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            paddingTop: 8,
+          }}
+        >
+          <button
+            type="button"
+            onClick={() => navigateTo(prevId)}
+            disabled={!prevId}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 6,
+              padding: '7px 12px',
+              borderRadius: 8,
+              fontSize: 13,
+              color: 'var(--text-2)',
+              background: 'none',
+              border: 'none',
+              cursor: 'pointer',
+              transition: 'background 0.15s, color 0.15s',
+              opacity: !prevId ? 0.3 : 1,
+              pointerEvents: !prevId ? 'none' : 'auto',
+            }}
+            onMouseEnter={(e) => {
+              ;(e.currentTarget as HTMLElement).style.background = 'var(--surface-2)'
+              ;(e.currentTarget as HTMLElement).style.color = 'var(--text)'
+            }}
+            onMouseLeave={(e) => {
+              ;(e.currentTarget as HTMLElement).style.background = 'none'
+              ;(e.currentTarget as HTMLElement).style.color = 'var(--text-2)'
+            }}
+          >
+            <svg
+              width="13"
+              height="13"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <line x1="19" y1="12" x2="5" y2="12" />
+              <polyline points="12 19 5 12 12 5" />
+            </svg>
+            上一题
+          </button>
+
+          <Link
+            to="/questions"
+            style={{
+              fontSize: 12,
+              color: 'var(--text-3)',
+              textDecoration: 'none',
+              transition: 'color 0.15s',
+            }}
+            onMouseEnter={(e) => {
+              ;(e.currentTarget as HTMLElement).style.color = 'var(--primary)'
+            }}
+            onMouseLeave={(e) => {
+              ;(e.currentTarget as HTMLElement).style.color = 'var(--text-3)'
+            }}
+          >
+            返回列表
+          </Link>
+
+          <button
+            type="button"
+            onClick={() => navigateTo(nextId)}
+            disabled={!nextId}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 6,
+              padding: '7px 12px',
+              borderRadius: 8,
+              fontSize: 13,
+              color: 'var(--text-2)',
+              background: 'none',
+              border: 'none',
+              cursor: 'pointer',
+              transition: 'background 0.15s, color 0.15s',
+              opacity: !nextId ? 0.3 : 1,
+              pointerEvents: !nextId ? 'none' : 'auto',
+            }}
+            onMouseEnter={(e) => {
+              ;(e.currentTarget as HTMLElement).style.background = 'var(--surface-2)'
+              ;(e.currentTarget as HTMLElement).style.color = 'var(--text)'
+            }}
+            onMouseLeave={(e) => {
+              ;(e.currentTarget as HTMLElement).style.background = 'none'
+              ;(e.currentTarget as HTMLElement).style.color = 'var(--text-2)'
+            }}
+          >
+            下一题
+            <svg
+              width="13"
+              height="13"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <line x1="5" y1="12" x2="19" y2="12" />
+              <polyline points="12 5 19 12 12 19" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      {/* ── AI Drawer — fixed overlay, never shifts main content ── */}
+      <AIDrawer
+        open={aiDrawerOpen}
+        onClose={() => setAiDrawerOpen(false)}
+        question={question}
+        answerVisible={answerVisible}
+        initialPrompt={aiInitialPrompt}
+        onInitialPromptConsumed={handleAIInitialPromptConsumed}
+        onOpenSettings={() => {
+          setAiDrawerOpen(false)
+          setSettingsOpen(true)
+        }}
+      />
+
+      <NoteDrawer
+        open={noteDrawerOpen}
+        onClose={() => setNoteDrawerOpen(false)}
+        question={question}
+        refreshKey={noteRefreshKey}
+        onContentStateChange={setHasNote}
+      />
+
+      {/* Settings Drawer */}
+      <SettingsDrawer open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+
+      {/* ── Streak Celebration overlay ── */}
+      {celebrationStreak > 0 && (
+        <StreakCelebration streak={celebrationStreak} onDone={() => setCelebrationStreak(0)} />
+      )}
+
+      <style>{`
+				@keyframes ai-dot-bounce {
+					0%, 60%, 100% { transform: translateY(0); opacity: 0.4; }
+					30% { transform: translateY(-4px); opacity: 1; }
+				}
+				@keyframes streak-pop {
+					0%   { opacity: 0; transform: translate(-50%, -50%) scale(0.5); }
+					15%  { opacity: 1; transform: translate(-50%, -50%) scale(1.15); }
+					25%  { transform: translate(-50%, -50%) scale(0.95); }
+					35%  { transform: translate(-50%, -50%) scale(1.05); }
+					50%  { transform: translate(-50%, -50%) scale(1); opacity: 1; }
+					80%  { transform: translate(-50%, -50%) scale(1); opacity: 1; }
+					100% { opacity: 0; transform: translate(-50%, -60%) scale(0.9); }
+				}
+				@media (max-width: 1023px) {
+					.ai-fab { display: flex !important; }
+				}
+				@media (min-width: 1024px) {
+					.ai-drawer-backdrop { display: none !important; }
+				}
+				@media (max-width: 520px) {
+					.note-drawer-panel {
+						top: auto !important;
+						left: 0 !important;
+						right: 0 !important;
+						width: 100% !important;
+						height: min(82dvh, 640px) !important;
+						border-left: none !important;
+						border-top: 1px solid var(--border-subtle) !important;
+						border-radius: 18px 18px 0 0 !important;
+						animation: slide-up 0.2s var(--ease-out) both !important;
+					}
+					.session-completion-stats {
+						grid-template-columns: 1fr !important;
+					}
+					.session-completion-actions {
+						flex-direction: column !important;
+					}
+					.session-completion-actions > button {
+						width: 100% !important;
+					}
+					.related-practice-header {
+						flex-direction: column !important;
+					}
+					.related-practice-row {
+						grid-template-columns: 1fr !important;
+					}
+				}
+			`}</style>
+      {/* ── Mobile FAB: AI Assistant ── */}
+      {!aiDrawerOpen && (
+        <button
+          type="button"
+          onClick={() => setAiDrawerOpen(true)}
+          className="ai-fab"
+          style={{
+            position: 'fixed',
+            bottom: 24,
+            right: 20,
+            zIndex: 140,
+            width: 52,
+            height: 52,
+            borderRadius: '50%',
+            border: 'none',
+            background: 'var(--surface-3)',
+            color: 'var(--text-3)',
+            boxShadow: 'var(--shadow-md)',
+            cursor: 'pointer',
+            display: 'none',
+            alignItems: 'center',
+            justifyContent: 'center',
+            transition: 'transform 0.18s var(--ease-spring), box-shadow 0.18s',
+          }}
+          onMouseEnter={(e) => {
+            ;(e.currentTarget as HTMLElement).style.transform = 'scale(1.08)'
+          }}
+          onMouseLeave={(e) => {
+            ;(e.currentTarget as HTMLElement).style.transform = 'scale(1)'
+          }}
+          title={isAiEnabled ? '打开 AI 助手（A）' : 'AI 助手（请先配置，快捷键 A）'}
+        >
+          <svg
+            width="22"
+            height="22"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <path d="M12 2a2 2 0 0 1 2 2c0 .74-.4 1.39-1 1.73V7h1a7 7 0 0 1 7 7h1a1 1 0 0 1 1 1v3a1 1 0 0 1-1 1h-1v1a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-1H2a1 1 0 0 1-1-1v-3a1 1 0 0 1 1-1h1a7 7 0 0 1 7-7h1V5.73c-.6-.34-1-.99-1-1.73a2 2 0 0 1 2-2z" />
+            <circle cx="7.5" cy="14.5" r="1.5" />
+            <circle cx="16.5" cy="14.5" r="1.5" />
+          </svg>
+        </button>
+      )}
+    </>
+  )
+}
