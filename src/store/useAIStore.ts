@@ -99,9 +99,9 @@ export const DEFAULT_SYSTEM_PROMPT = `你是 面霸 的技术面试教练，负�
 export const DEFAULT_AI_CONFIG: AIConfig = {
   enabled: true,
   provider: 'xiaomimimo',
-  apiKey: 'tp-cuyrq95przo9zerrhf9vl86hy04418ibbaa9mwk9jdeggv3z',
-  baseUrl: 'https://token-plan-cn.xiaomimimo.com/v1',
-  model: 'mimo-v2.5-pro',
+  apiKey: import.meta.env.VITE_AI_API_KEY ?? '',
+  baseUrl: import.meta.env.VITE_AI_BASE_URL ?? 'https://token-plan-cn.xiaomimimo.com/v1',
+  model: import.meta.env.VITE_AI_MODEL ?? 'mimo-v2.5-pro',
   temperature: 0.7,
   maxTokens: 2000,
   systemPrompt: DEFAULT_SYSTEM_PROMPT,
