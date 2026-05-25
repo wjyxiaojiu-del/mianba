@@ -1,3 +1,5 @@
+> **中文** | [English](README_en.md)
+
 <div align="center">
 
 # 面霸
